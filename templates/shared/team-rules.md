@@ -70,6 +70,13 @@ conflict core/rules.md wins. Your own changes go to core/rules.md, not here.
 - A look longer than 3-4 calls goes to a subagent; texts for people and decisions never do.
   Details: ~/.claude-lab/shared/{AGENTS,PARALLEL-AGENTS}.md.
 
+## Turn economy
+- Every turn re-reads the whole loaded memory, so fewer calls: merge checks into one command, read a file once.
+- Mechanics longer than 3-4 calls (search, logs, collection, render, checks) go to the Agent tool with
+  model="sonnet"; you take only its output and verify it before it reaches the owner.
+- Send the owner one reply per task, files in one batch, not one by one.
+- The main model does not change; texts and decisions for people you write yourself.
+
 ## Restarts
 - Never restart your own service directly. Ask for it: `echo <agent> > /tmp/channel-restart-request`;
   the guard restarts it quietly when the turn is over.
