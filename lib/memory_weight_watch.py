@@ -164,9 +164,10 @@ def heavy_turn(agent_dir: Path) -> list[tuple[int, str]]:
 
 
 def heavy_journals(agent_dir: Path, rows: list | None = None) -> list[tuple[int, str]]:
-    """Journal files loaded every turn and over the limit: [(bytes, name)]."""
+    """Journal files over the limit: [(bytes, name)]. Files read at session START (not @-included)
+    count too: a Read-loaded 96 KB handoff stayed green while it was paid for in every session."""
     rows = weigh_rows(agent_dir) if rows is None else rows
-    return [(r.size, r.name) for r in rows if r.journal and r.included and iw.over_limit(r)]
+    return [(r.size, r.name) for r in rows if r.journal and iw.over_limit(r)]
 
 
 def static_name(name: str) -> str:
@@ -269,7 +270,9 @@ def signal_text(heavy: list[tuple[int, str]], days: int) -> str:
     return (
         f"[сторож памяти, правило 5b] Постоянная память тяжелее порога, ночь подряд: {days}.\n"
         f"{files}\n{fold}\n"
-        "Эти файлы перечитываются КАЖДЫМ твоим ходом. Почисти сам, в этом же ходе:\n"
+        "Эти файлы перечитываются КАЖДЫМ твоим ходом или читаются при старте сессии. Правило 5b: "
+        "handoff.md и decisions.md не больше 15 КБ каждый, включая файлы, которые ты читаешь при старте. "
+        "Почисти сам, в этом же ходе:\n"
         "1. Бэкап рядом: cp -a <файл> <файл>.bak-<ГГГГММДД>-memory-5b\n"
         "2. Пройди КАЖДЫЙ пункт handoff и сверь с доской, логами и перепиской: задача правда закрыта "
         "или ещё открыта. Закрыта: закрой её и на доске, если висит.\n"

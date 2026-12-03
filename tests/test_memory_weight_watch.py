@@ -115,11 +115,41 @@ def heavy_rules_file_is_not_a_journal():
 
 
 @case
-def not_included_handoff_is_ignored():
+def start_read_handoff_over_cap_is_signalled():
     lab, st = env()
-    make_agent(lab, "a", handoff=BIG, include_handoff=False)
+    make_agent(lab, "a", handoff="x" * (96 * 1024), include_handoff=False)
+    n = Rec()
+    go(lab, st, D1, n)
+    assert len(n.calls) == 1 and ".claude/core/hot/handoff.md: 96 КБ при потолке 15 КБ" in n.calls[0][1], n.calls
+    assert "читаются при старте" in n.calls[0][1]
+
+
+@case
+def start_read_handoff_under_cap_is_silent():
+    lab, st = env()
+    make_agent(lab, "a", include_handoff=False)
     n = Rec()
     assert go(lab, st, D1, n) == [] and n.calls == []
+
+
+@case
+def archived_big_journal_is_not_signalled():
+    lab, st = env()
+    make_agent(lab, "a", include_handoff=False)
+    arch = lab / "a" / ".claude" / "core" / "archive"
+    arch.mkdir(parents=True)
+    (arch / "handoff.md").write_text("x" * (96 * 1024))
+    n = Rec()
+    assert go(lab, st, D1, n) == [] and n.calls == []
+
+
+@case
+def included_journal_is_not_double_counted():
+    lab, st = env()
+    make_agent(lab, "a", handoff="x" * (96 * 1024), include_handoff=True)
+    n = Rec()
+    go(lab, st, D1, n)
+    assert len(n.calls) == 1 and n.calls[0][1].count("core/hot/handoff.md:") == 1, n.calls
 
 
 @case
