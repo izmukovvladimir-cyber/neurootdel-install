@@ -326,5 +326,25 @@ check("R2 M7: two submissions of one message call the model once", sm.calls == 1
 pc._store("ag", "7122", "не так", "none", {})
 check("R2 M8: the guard's cache read ignores short text like the detector", pc.cached_verdict("ag", "7122", "не так") is None)
 
+# ---- Codex round 3 (cheap items)
+env_inf = subprocess.run([sys.executable, "-c", "import people_classifier as p; print(p.TIMEOUT)"], cwd=HOOKS, text=True, capture_output=True,
+                         env={"PCG_CLASSIFIER_TIMEOUT": "inf", "PCG_STATE_DIR": str(STATE), "PATH": "/usr/bin:/bin"})
+check("R3 timeout inf -> default 9.0", env_inf.returncode == 0 and env_inf.stdout.strip() == "9.0")
+nan_env = subprocess.run([sys.executable, "-c", "import people_classifier as p; print(p.TIMEOUT)"], cwd=HOOKS, text=True, capture_output=True,
+                         env={"PCG_CLASSIFIER_TIMEOUT": "nan", "PCG_STATE_DIR": str(STATE), "PATH": "/usr/bin:/bin"})
+check("R3 timeout nan -> default 9.0", nan_env.stdout.strip() == "9.0")
+img = {"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {}}]}}
+check("R3 image-only human entry is a turn boundary", core._human_text(img) == "" and guard(C, "7200", "correction", [{"type": "assistant", "message": {"content": []}}, img]) == "")
+noid_use = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/a/core/PEOPLE_RULES.md"}}]}}
+noid_res = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+check("R3 id-less tool_use / tool_result never pair", not core.recorded([noid_use, noid_res]))
+pc.TIMEOUT, saved_t = 0.2, pc.TIMEOUT
+lock_holder = pc._key_lock("ag", "7210")
+lock_holder.__enter__()
+sm2 = Mock('{"verdict":"correction"}')
+check("R3 lock not obtained: no model call, no competing verdict", pc.classify_message("ag", "7210", "А", "Это не так, не меняй шрифты", sm2) is None and sm2.calls == 0)
+lock_holder.__exit__(None, None, None)
+pc.TIMEOUT = saved_t
+
 print(f"\n{'OK' if not FAIL else 'FAILED'}: {FAIL} failed")
 sys.exit(1 if FAIL else 0)

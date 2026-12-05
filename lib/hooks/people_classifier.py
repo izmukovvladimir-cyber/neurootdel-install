@@ -42,7 +42,7 @@ def _env_float(name: str, default: float) -> float:
         v = float(os.environ.get(name, ""))
     except ValueError:
         return default
-    return v if v > 0 else default
+    return v if 0 < v < 3600 else default  # finite and sane: nan / inf / 1e309 give the default
 
 
 TIMEOUT = _env_float("PCG_CLASSIFIER_TIMEOUT", 9.0)
@@ -225,24 +225,27 @@ def _prune() -> None:
 @contextlib.contextmanager
 def _key_lock(agent: str, message_id: str):
     """Serialise lookup + model call + store of ONE message across processes (two submissions of the same id classify once).
-    Waits at most TIMEOUT + 1 s, then goes on without the lock: a hook never hangs."""
+    Waits at most TIMEOUT + 1 s (monotonic clock). Yields True when the lock is held; False when it could not be taken: the caller then
+    reads the cache and does NOT call the model on a miss (no second, competing verdict)."""
     fh = None
+    held = False
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         fh = (CACHE_DIR / f".lock-{_cache_name(agent, message_id)}").open("a")
-        deadline = time.time() + TIMEOUT + 1
+        deadline = time.monotonic() + TIMEOUT + 1
         while True:
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
                 break
             except OSError:
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
     except OSError:
         pass
     try:
-        yield
+        yield held
     finally:
         if fh is not None:
             fh.close()
@@ -254,10 +257,12 @@ def classify_message(agent: str, message_id: str, name: str, text: str,
     A verdict the other hook cannot read (no message id, cache write failed) is never returned: both hooks then use the regex."""
     if not enabled() or not message_id or message_id == "?" or len(text.strip()) < MODEL_MIN_LEN:
         return None
-    with _key_lock(agent, message_id):
+    with _key_lock(agent, message_id) as held:
         hit = cached_verdict(agent, message_id, text)
         if hit:
             return hit
+        if not held:
+            return None
         verdict, usage = classify_text(name, text, model)
         if verdict and _store(agent, message_id, text, verdict, usage):
             return verdict

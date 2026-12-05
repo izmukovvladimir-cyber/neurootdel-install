@@ -168,8 +168,8 @@ def _human_text(entry: dict) -> str | None:
         return c
     if isinstance(c, list):
         parts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
-        if parts and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
-            return "\n".join(str(p) for p in parts)
+        if not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            return "\n".join(str(p) for p in parts)  # image-only / non-text human entry: still a turn boundary (empty text)
     return None
 
 
@@ -234,7 +234,8 @@ def _tool_results(turn: list[dict]) -> dict[str, bool]:
             continue
         for b in content:
             if isinstance(b, dict) and b.get("type") == "tool_result":
-                out[str(b.get("tool_use_id", ""))] = b.get("is_error") is True
+                if b.get("tool_use_id"):  # an id-less result pairs with nothing
+                    out[str(b["tool_use_id"])] = b.get("is_error") is True
     return out
 
 
@@ -249,8 +250,8 @@ def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Patter
         for b in content if isinstance(content, list) else []:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
-            if results.get(str(b.get("id", "")), True) is not False:
-                continue
+            if not b.get("id") or results.get(str(b["id"]), True) is not False:
+                continue  # no id or no successful paired result: the write is not credited
             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
             name = b.get("name", "")
             if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
