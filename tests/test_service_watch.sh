@@ -207,6 +207,14 @@ check "weight cron: hourly --auto as root"  grep -qE '^20 \* \* \* \* root /usr/
 check "weight cron: stop file named"         grep -q 'memory-weight/STOP' "$WF"
 check "weight cron: no CRON_TZ"              bash -c '! grep -q CRON_TZ "$0"' "$WF"
 check "weight cron: called from install_guard" bash -c 'sed -n "/^install_guard()/,/^}/p" "$0" | grep -q "^    install_memory_weight_cron$"' "${REPO}/install.sh"
+install() { :; }
+install_day_review_cron
+unset -f install
+DF="${TDIR}/cron-neurootdel-day-review"
+check "day-review cron: file written"       test -s "$DF"
+check "day-review cron: hourly --auto as the agent user, flock" grep -qE '^10 \* \* \* \* neurootdel /usr/bin/flock -n .*/day-review/run.lock /usr/bin/python3 /usr/local/lib/neurootdel/day_review.py --auto ' "$DF"
+check "day-review cron: stop file named"    grep -q 'day-review/STOP' "$DF"
+check "day-review cron: called from install_guard" bash -c 'sed -n "/^install_guard()/,/^}/p" "$0" | grep -q "^    install_day_review_cron$"' "${REPO}/install.sh"
 check "memory cron: no ov-session-sync"      bash -c '! grep -q "ov-session-sync" <(sed -n "/^install_memory_cron()/,/^}/p" "$0")' "${REPO}/install.sh"
 write_as_user() { install -m "${3:-0644}" "$1" "$2"; }
 JARVIS_ENV_DIR="${TDIR}/etc/jarvis"
