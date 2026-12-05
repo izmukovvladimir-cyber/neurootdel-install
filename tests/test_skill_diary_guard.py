@@ -40,6 +40,8 @@ check("edit adds dated heading", run("Edit", {"file_path": SKILL, "old_string": 
                                               "new_string": "x\n### 05.12.2026\n- y"}), 2)
 check("multiedit one bad edit", run("MultiEdit", {"file_path": SKILL, "edits": [
     {"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "c ОТМЕНЁН"}]}), 2)
+check("multiedit with edits not a list: fail open", run("MultiEdit", {"file_path": SKILL, "edits": 1}), 0)
+check("multiedit with edits a string: fail open", run("MultiEdit", {"file_path": SKILL, "edits": "x"}), 0)
 
 # Additions without marks, removals, kept marks: allowed
 check("plain addition passes", run("Edit", {"file_path": SKILL, "old_string": "- правило А",

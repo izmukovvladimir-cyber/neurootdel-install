@@ -14,6 +14,8 @@ Stop: touch <state>/CLASSIFIER_STOP (regex only), or PCG_CLASSIFIER=0 in the env
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -154,9 +156,15 @@ def classify_text(name: str, text: str,
 
 # --------------------------------------------------------------------------- cache by message_id
 
+def _cache_name(agent: str, message_id: str) -> str:
+    """File name of the entry: readable prefix + hash of the FULL key, so a/b and a_b never share a file."""
+    safe = re.sub(r"[^\w.-]", "_", f"{agent}__{message_id}")[:80]
+    key = hashlib.sha1((agent + "\0" + message_id).encode("utf-8")).hexdigest()[:12]
+    return f"{safe}__{key}.json"
+
+
 def _cache_file(agent: str, message_id: str) -> Path:
-    safe = re.sub(r"[^\w.-]", "_", f"{agent}__{message_id}")
-    return CACHE_DIR / f"{safe}.json"
+    return CACHE_DIR / _cache_name(agent, message_id)
 
 
 def cached_verdict(agent: str, message_id: str, text: str | None = None) -> str | None:
@@ -164,6 +172,8 @@ def cached_verdict(agent: str, message_id: str, text: str | None = None) -> str 
     The stop switch is checked BEFORE the cache: a disabled classifier means regex only, cached verdicts included."""
     if not enabled() or not message_id or message_id == "?":
         return None
+    if text is not None and len(text.strip()) < MODEL_MIN_LEN:
+        return None  # the detector never classifies short text: the guard must not read a verdict for it either
     try:
         rec = json.loads(_cache_file(agent, message_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -187,7 +197,10 @@ def _store(agent: str, message_id: str, text: str, verdict: str, usage: dict) ->
                "in": usage.get("input_tokens"), "cache_read": usage.get("cache_read_input_tokens"),
                "cache_write": usage.get("cache_creation_input_tokens"), "out": usage.get("output_tokens"),
                "cost_usd": usage.get("cost_usd")}
-        _cache_file(agent, message_id).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        target = _cache_file(agent, message_id)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)  # atomic: a reader sees the old entry or the whole new one, never half
         _prune()
         return True
     except OSError as exc:
@@ -201,12 +214,38 @@ def _prune() -> None:
         if marker.exists() and time.time() - marker.stat().st_mtime < 86400:
             return
         cutoff = time.time() - CACHE_KEEP_DAYS * 86400
-        for f in CACHE_DIR.glob("*.json"):
+        for f in (*CACHE_DIR.glob("*.json"), *CACHE_DIR.glob(".lock-*"), *CACHE_DIR.glob(".*.tmp")):
             if f.stat().st_mtime < cutoff:
                 f.unlink()
         marker.touch()
     except OSError:
         pass
+
+
+@contextlib.contextmanager
+def _key_lock(agent: str, message_id: str):
+    """Serialise lookup + model call + store of ONE message across processes (two submissions of the same id classify once).
+    Waits at most TIMEOUT + 1 s, then goes on without the lock: a hook never hangs."""
+    fh = None
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fh = (CACHE_DIR / f".lock-{_cache_name(agent, message_id)}").open("a")
+        deadline = time.time() + TIMEOUT + 1
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def classify_message(agent: str, message_id: str, name: str, text: str,
@@ -215,10 +254,11 @@ def classify_message(agent: str, message_id: str, name: str, text: str,
     A verdict the other hook cannot read (no message id, cache write failed) is never returned: both hooks then use the regex."""
     if not enabled() or not message_id or message_id == "?" or len(text.strip()) < MODEL_MIN_LEN:
         return None
-    hit = cached_verdict(agent, message_id, text)
-    if hit:
-        return hit
-    verdict, usage = classify_text(name, text, model)
-    if verdict and _store(agent, message_id, text, verdict, usage):
-        return verdict
+    with _key_lock(agent, message_id):
+        hit = cached_verdict(agent, message_id, text)
+        if hit:
+            return hit
+        verdict, usage = classify_text(name, text, model)
+        if verdict and _store(agent, message_id, text, verdict, usage):
+            return verdict
     return None

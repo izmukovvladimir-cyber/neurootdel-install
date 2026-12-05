@@ -75,7 +75,8 @@ def old_new_pairs(tool_name: str, tool_input: dict[str, object]) -> list[tuple[s
     if tool_name == "Edit":
         return [(str(tool_input.get("old_string") or ""), str(tool_input.get("new_string") or ""))]
     if tool_name == "MultiEdit":
-        edits = tool_input.get("edits") or []
+        edits = tool_input.get("edits")
+        edits = edits if isinstance(edits, list) else []
         return [(str(e.get("old_string") or ""), str(e.get("new_string") or ""))
                 for e in edits if isinstance(e, dict)]
     if tool_name == "Write":

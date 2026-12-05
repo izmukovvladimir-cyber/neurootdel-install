@@ -89,19 +89,25 @@ def is_teaching_broad(text: str) -> re.Match[str] | None:
 
 
 # Files whose edit counts as "recorded".
+# A path boundary on both sides: no prefix lookalike (xcore/...), no longer name after the match (.bak, .extra, /sub), a directory match
+# (references/, core/school/) takes anything below it.
+_HEAD = r"(?<![\w.\-])"
+_TAIL = r"(?:(?<=/)|(?![\w.\-/~]))"
 RECORD_PATH_RE = re.compile(
-    r"core/(?:PEOPLE_RULES|TONE_OF_VOICE|TEXT_RULES|rules|\w+_RULES|\w+_CANON|\w+_STYLE)\.md|PEOPLE_RULES\.md|playbook|"
-    r"/skills/[^/\s]+/(?:SKILL\.md|references/)"
+    r"(?:" + _HEAD + r"core/(?:PEOPLE_RULES|TONE_OF_VOICE|TEXT_RULES|rules|\w+_RULES|\w+_CANON|\w+_STYLE)\.md|" + _HEAD + r"PEOPLE_RULES\.md|"
+    r"(?<![\w\-])playbooks?(?:[\w\-]*\.md|/)|(?<![\w\-])[\w\-]*playbook[\w\-]*\.md|"
+    r"/skills/[^/\s]+/(?:SKILL\.md|references/))" + _TAIL
 )
 # Where a teaching is recorded: the knowledge file, not a rules file.
-KNOWLEDGE_PATH_RE = re.compile(r"core/KNOWLEDGE\.md")
+KNOWLEDGE_PATH_RE = re.compile(_HEAD + r"core/KNOWLEDGE\.md" + _TAIL)
 # A Bash command counts only when a write operator points AT a rules file (not 2>&1, not a grep of it).
 def _bash_write_res(rec: str) -> tuple[re.Pattern[str], ...]:
+    """A write operator whose DESTINATION token is a record file (not 2>&1, not a grep of it, not the name in a later argument)."""
     return (
         re.compile(r"(?:(?<![\d&])>>?|\btee\b(?:\s+-a)?|\bsed\s+-i\S*(?:\s+-\S+)*(?:\s+'[^']*'|\s+\"[^\"]*\")?)"
-                   r"\s*(?!/dev/null)[^|;&\n]*?(?:" + rec + r")(?!\.(?:bak|old|orig|tmp|save|swp|rej))"),
+                   r"\s*(?!/dev/null)[\"']?[^\s|;&<>\"']*?(?:" + rec + ")"),
         re.compile(r"(?:" + rec + r")[^\n]*?(?:\.write_text\(|\.write\(|\.open\([^)]*['\"][wa])"),
-        re.compile(r"\b(?:cp|mv)\s+\S+\s+\S*(?:" + rec + r")(?!\.(?:bak|old|orig|tmp|save|swp|rej))"),
+        re.compile(r"\b(?:cp|mv)\s+\S+\s+[\"']?\S*?(?:" + rec + ")"),
     )
 
 
@@ -109,6 +115,7 @@ BASH_WRITE_RES = _bash_write_res(RECORD_PATH_RE.pattern)
 KNOWLEDGE_WRITE_RES = _bash_write_res(KNOWLEDGE_PATH_RE.pattern)
 # One rule for every hook: a block counts only when it is CLOSED by </channel>; an unclosed tail is ignored (it may be forged or cut).
 CHANNEL_RE = re.compile(r"<channel\b([^>]*)>(.*?)</channel>", re.S)
+OPENER_RE = re.compile(r"<channel\b")
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 TAIL_BYTES = 3 * 1024 * 1024
 
@@ -154,6 +161,8 @@ def _human_text(entry: dict) -> str | None:
     if entry.get("type") != "user":
         return None
     msg = entry.get("message")
+    if isinstance(msg, str):
+        return msg  # a user entry of an odd shape still ends the previous turn
     c = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(c, str):
         return c
@@ -168,6 +177,8 @@ def parse_channels(text: str) -> list[Message]:
     """Every closed <channel> block of the text as a Message. The ONLY parser: both hooks use it, so the text (and its hash) is identical."""
     out: list[Message] = []
     for m in CHANNEL_RE.finditer(text):
+        if OPENER_RE.search(m.group(2)):
+            continue  # another opener inside: an unclosed block or a forged envelope, attribution is ambiguous: skip the whole match
         attrs = dict(ATTR_RE.findall(m.group(1)))
         body = META_RE.sub("", m.group(2))
         # voice/video messages carry their words in the transcript attribute
@@ -202,38 +213,34 @@ def current_turn(entries: list[dict]) -> tuple[list[Message], list[dict]]:
     return msgs, entries[first:]
 
 
-_BACKUP_TAIL_RE = re.compile(r"\.(?:bak|old|orig|tmp|save|swp|rej)", re.I)
+def _path_matches(path_re: re.Pattern[str], path: str, root: Path | None = None) -> bool:
+    """The edited file IS a record file of THIS agent: the regex carries the path boundaries, a non-directory match must end the path,
+    and an absolute path must sit inside the agent's own directory (another agent's core/KNOWLEDGE.md does not count)."""
+    p = os.path.normpath(path)
+    if root is not None and os.path.isabs(p):
+        r = os.path.normpath(str(root))
+        if p != r and not p.startswith(r + os.sep):
+            return False
+    return any(m.group().endswith("/") or m.end() == len(p) for m in path_re.finditer(p))
 
 
-def _path_matches(path_re: re.Pattern[str], path: str) -> bool:
-    """The edited file IS a record file: the match sits on a path boundary and is not followed by more name (core/KNOWLEDGE.md.bak is not)."""
-    for m in path_re.finditer(path):
-        rest = path[m.end():]
-        head_ok = m.start() == 0 or path[m.start() - 1] == "/" or m.group().startswith("/") or "playbook" in m.group()
-        tail_ok = (rest == "" or rest.startswith("/") or m.group().endswith("/")
-                   or (m.group().endswith("playbook") and re.fullmatch(r"[\w.-]*\.md", rest) is not None
-                       and not _BACKUP_TAIL_RE.search(rest)))
-        if head_ok and tail_ok:
-            return True
-    return False
-
-
-def _failed_tool_ids(turn: list[dict]) -> set[str]:
-    """tool_use ids whose paired tool_result is an error."""
-    bad: set[str] = set()
+def _tool_results(turn: list[dict]) -> dict[str, bool]:
+    """{tool_use id: is_error} of every tool_result in the turn."""
+    out: dict[str, bool] = {}
     for e in turn:
         msg = e.get("message")
         content = msg.get("content") if isinstance(msg, dict) else None
         if e.get("type") != "user" or not isinstance(content, list):
             continue
         for b in content:
-            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") is True:
-                bad.add(str(b.get("tool_use_id", "")))
-    return bad
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                out[str(b.get("tool_use_id", ""))] = b.get("is_error") is True
+    return out
 
 
-def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Pattern[str], ...]) -> bool:
-    bad = _failed_tool_ids(turn)
+def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Pattern[str], ...], root: Path | None = None) -> bool:
+    """A write counts only with a paired tool_result that is not an error (an interrupted or failed call does not)."""
+    results = _tool_results(turn)
     for e in turn:
         if e.get("type") != "assistant":
             continue
@@ -242,12 +249,12 @@ def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Patter
         for b in content if isinstance(content, list) else []:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
-            if str(b.get("id", "")) in bad:
+            if results.get(str(b.get("id", "")), True) is not False:
                 continue
             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
             name = b.get("name", "")
             if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-                if _path_matches(path_re, str(inp.get("file_path", ""))):
+                if _path_matches(path_re, str(inp.get("file_path", "")), root):
                     return True
             elif name == "Bash":
                 cmd = str(inp.get("command", ""))
@@ -256,12 +263,12 @@ def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Patter
     return False
 
 
-def recorded(turn: list[dict]) -> bool:
-    return _wrote(turn, RECORD_PATH_RE, BASH_WRITE_RES)
+def recorded(turn: list[dict], root: Path | None = None) -> bool:
+    return _wrote(turn, RECORD_PATH_RE, BASH_WRITE_RES, root)
 
 
-def recorded_teaching(turn: list[dict]) -> bool:
-    return _wrote(turn, KNOWLEDGE_PATH_RE, KNOWLEDGE_WRITE_RES)
+def recorded_teaching(turn: list[dict], root: Path | None = None) -> bool:
+    return _wrote(turn, KNOWLEDGE_PATH_RE, KNOWLEDGE_WRITE_RES, root)
 
 
 def load_people(ws: Path) -> dict[str, str]:
@@ -311,6 +318,7 @@ def _safe_id(mid: str) -> str:
 def evaluate_full(ws: Path, transcript: Path) -> tuple[str, str, list[str], str]:
     """Return ("pass"|"block", log detail WITHOUT message text, unrecorded kinds, detail with the text for the agent's reminder)."""
     agent = agent_of(ws)
+    root = ws.parent
     people = load_people(ws)
     if not people:
         return "pass", "agent not tracked", [], ""
@@ -324,12 +332,12 @@ def evaluate_full(ws: Path, transcript: Path) -> tuple[str, str, list[str], str]
     kinds: list[str] = []
     parts: list[str] = []
     safe: list[str] = []
-    if corr and not recorded(turn):
+    if corr and not recorded(turn, root):
         kinds.append("correction")
         who = ", ".join(sorted({people[m.user_id] for m in corr}))
         parts.append(f"{who}: {corr[-1].text.replace(chr(10), ' ')[:160]}")
         safe.append("correction msg " + ",".join(_safe_id(m.message_id) for m in corr))
-    if teach and not recorded_teaching(turn):
+    if teach and not recorded_teaching(turn, root):
         kinds.append("teaching")
         who = ", ".join(sorted({people[m.user_id] for m in teach}))
         parts.append(f"обучение, {who}: {teach[-1].text.replace(chr(10), ' ')[:160]}")
