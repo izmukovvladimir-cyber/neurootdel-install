@@ -34,7 +34,17 @@ STATE_DIR = Path(os.environ.get("PCG_STATE_DIR", str(HOME / ".claude-lab/shared/
 CACHE_DIR = STATE_DIR / "verdicts"
 CLAUDE_BIN = os.environ.get("PCG_CLAUDE_BIN") or shutil.which("claude") or str(HOME / ".local/bin/claude")
 MODEL = os.environ.get("PCG_CLASSIFIER_MODEL", "haiku")
-TIMEOUT = float(os.environ.get("PCG_CLASSIFIER_TIMEOUT", "9"))
+def _env_float(name: str, default: float) -> float:
+    """Float from the environment; a bad or non-positive value gives the default (a hook must not die at import)."""
+    try:
+        v = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+TIMEOUT = _env_float("PCG_CLASSIFIER_TIMEOUT", 9.0)
+MODEL_MIN_LEN = 8        # shorter text never goes to the model: the regexes alone decide
 TEXT_CAP = 3000          # chars of the message sent to the model (head 2/3 + tail 1/3 when longer)
 CACHE_KEEP_DAYS = 14
 VERDICTS = ("correction", "teaching", "both", "none")
@@ -150,8 +160,9 @@ def _cache_file(agent: str, message_id: str) -> Path:
 
 
 def cached_verdict(agent: str, message_id: str, text: str | None = None) -> str | None:
-    """Cached verdict of the message, None when there is none. A given `text` must match the cached text hash."""
-    if not message_id or message_id == "?":
+    """Cached verdict of the message, None when there is none. A given `text` must match the cached text hash.
+    The stop switch is checked BEFORE the cache: a disabled classifier means regex only, cached verdicts included."""
+    if not enabled() or not message_id or message_id == "?":
         return None
     try:
         rec = json.loads(_cache_file(agent, message_id).read_text(encoding="utf-8"))
@@ -168,7 +179,8 @@ def _sha(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _store(agent: str, message_id: str, text: str, verdict: str, usage: dict) -> None:
+def _store(agent: str, message_id: str, text: str, verdict: str, usage: dict) -> bool:
+    """True when the verdict is on disk, i.e. visible to the other hook."""
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         rec = {"verdict": verdict, "sha": _sha(text), "ts": int(time.time()), "model": MODEL,
@@ -177,8 +189,10 @@ def _store(agent: str, message_id: str, text: str, verdict: str, usage: dict) ->
                "cost_usd": usage.get("cost_usd")}
         _cache_file(agent, message_id).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         _prune()
+        return True
     except OSError as exc:
         log.warning("verdict cache write failed: %s", exc)
+        return False
 
 
 def _prune() -> None:
@@ -197,13 +211,14 @@ def _prune() -> None:
 
 def classify_message(agent: str, message_id: str, name: str, text: str,
                      model: Callable[[str], tuple[str, dict]] | None = None) -> str | None:
-    """Cached verdict, else one model call (then cached). None = no verdict, use the regex."""
+    """Cached verdict, else one model call (then cached). None = no verdict, use the regex.
+    A verdict the other hook cannot read (no message id, cache write failed) is never returned: both hooks then use the regex."""
+    if not enabled() or not message_id or message_id == "?" or len(text.strip()) < MODEL_MIN_LEN:
+        return None
     hit = cached_verdict(agent, message_id, text)
     if hit:
         return hit
-    if not enabled() and model is None:
-        return None
     verdict, usage = classify_text(name, text, model)
-    if verdict and message_id and message_id != "?":
-        _store(agent, message_id, text, verdict, usage)
-    return verdict
+    if verdict and _store(agent, message_id, text, verdict, usage):
+        return verdict
+    return None

@@ -99,14 +99,15 @@ KNOWLEDGE_PATH_RE = re.compile(r"core/KNOWLEDGE\.md")
 def _bash_write_res(rec: str) -> tuple[re.Pattern[str], ...]:
     return (
         re.compile(r"(?:(?<![\d&])>>?|\btee\b(?:\s+-a)?|\bsed\s+-i\S*(?:\s+-\S+)*(?:\s+'[^']*'|\s+\"[^\"]*\")?)"
-                   r"\s*(?!/dev/null)[^|;&\n]*?(?:" + rec + ")"),
+                   r"\s*(?!/dev/null)[^|;&\n]*?(?:" + rec + r")(?!\.(?:bak|old|orig|tmp|save|swp|rej))"),
         re.compile(r"(?:" + rec + r")[^\n]*?(?:\.write_text\(|\.write\(|\.open\([^)]*['\"][wa])"),
-        re.compile(r"\b(?:cp|mv)\s+\S+\s+\S*(?:" + rec + ")"),
+        re.compile(r"\b(?:cp|mv)\s+\S+\s+\S*(?:" + rec + r")(?!\.(?:bak|old|orig|tmp|save|swp|rej))"),
     )
 
 
 BASH_WRITE_RES = _bash_write_res(RECORD_PATH_RE.pattern)
 KNOWLEDGE_WRITE_RES = _bash_write_res(KNOWLEDGE_PATH_RE.pattern)
+# One rule for every hook: a block counts only when it is CLOSED by </channel>; an unclosed tail is ignored (it may be forged or cut).
 CHANNEL_RE = re.compile(r"<channel\b([^>]*)>(.*?)</channel>", re.S)
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 TAIL_BYTES = 3 * 1024 * 1024
@@ -152,26 +153,34 @@ def _human_text(entry: dict) -> str | None:
     """Text of a human user entry, None for tool results and non-user entries."""
     if entry.get("type") != "user":
         return None
-    c = (entry.get("message") or {}).get("content")
+    msg = entry.get("message")
+    c = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(c, str):
         return c
     if isinstance(c, list):
         parts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
         if parts and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
-            return "\n".join(parts)
+            return "\n".join(str(p) for p in parts)
     return None
 
 
+def parse_channels(text: str) -> list[Message]:
+    """Every closed <channel> block of the text as a Message. The ONLY parser: both hooks use it, so the text (and its hash) is identical."""
+    out: list[Message] = []
+    for m in CHANNEL_RE.finditer(text):
+        attrs = dict(ATTR_RE.findall(m.group(1)))
+        body = META_RE.sub("", m.group(2))
+        # voice/video messages carry their words in the transcript attribute
+        tr = " ".join(v for k, v in ATTR_RE.findall(body) if k == "transcript")
+        plain = re.sub(r"<[^>]+>", " ", body).strip()
+        out.append(Message(attrs.get("user_id", ""), (plain + " " + tr).strip(), attrs.get("message_id", "")))
+    return out
+
+
 def parse_channel(text: str) -> Message | None:
-    m = CHANNEL_RE.search(text)
-    if not m:
-        return None
-    attrs = dict(ATTR_RE.findall(m.group(1)))
-    body = META_RE.sub("", m.group(2))
-    # voice/video messages carry their words in the transcript attribute
-    tr = " ".join(v for k, v in ATTR_RE.findall(body) if k == "transcript")
-    plain = re.sub(r"<[^>]+>", " ", body).strip()
-    return Message(attrs.get("user_id", ""), (plain + " " + tr).strip(), attrs.get("message_id", ""))
+    """First closed block, None when there is none."""
+    msgs = parse_channels(text)
+    return msgs[0] if msgs else None
 
 
 def current_turn(entries: list[dict]) -> tuple[list[Message], list[dict]]:
@@ -188,24 +197,57 @@ def current_turn(entries: list[dict]) -> tuple[list[Message], list[dict]]:
         if pos < len(idx) - 1 and any(entries[j].get("type") == "assistant" for j in range(i + 1, idx[pos + 1])):
             break
         first = i
-        m = parse_channel(_human_text(entries[i]) or "")
-        if m:
-            msgs.append(m)
+        msgs.extend(parse_channels(_human_text(entries[i]) or ""))
         pos -= 1
     return msgs, entries[first:]
 
 
+_BACKUP_TAIL_RE = re.compile(r"\.(?:bak|old|orig|tmp|save|swp|rej)", re.I)
+
+
+def _path_matches(path_re: re.Pattern[str], path: str) -> bool:
+    """The edited file IS a record file: the match sits on a path boundary and is not followed by more name (core/KNOWLEDGE.md.bak is not)."""
+    for m in path_re.finditer(path):
+        rest = path[m.end():]
+        head_ok = m.start() == 0 or path[m.start() - 1] == "/" or m.group().startswith("/") or "playbook" in m.group()
+        tail_ok = (rest == "" or rest.startswith("/") or m.group().endswith("/")
+                   or (m.group().endswith("playbook") and re.fullmatch(r"[\w.-]*\.md", rest) is not None
+                       and not _BACKUP_TAIL_RE.search(rest)))
+        if head_ok and tail_ok:
+            return True
+    return False
+
+
+def _failed_tool_ids(turn: list[dict]) -> set[str]:
+    """tool_use ids whose paired tool_result is an error."""
+    bad: set[str] = set()
+    for e in turn:
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if e.get("type") != "user" or not isinstance(content, list):
+            continue
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") is True:
+                bad.add(str(b.get("tool_use_id", "")))
+    return bad
+
+
 def _wrote(turn: list[dict], path_re: re.Pattern[str], bash_res: tuple[re.Pattern[str], ...]) -> bool:
+    bad = _failed_tool_ids(turn)
     for e in turn:
         if e.get("type") != "assistant":
             continue
-        for b in (e.get("message") or {}).get("content") or []:
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
-            inp = b.get("input") or {}
+            if str(b.get("id", "")) in bad:
+                continue
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
             name = b.get("name", "")
             if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-                if path_re.search(str(inp.get("file_path", ""))):
+                if _path_matches(path_re, str(inp.get("file_path", ""))):
                     return True
             elif name == "Bash":
                 cmd = str(inp.get("command", ""))
@@ -242,49 +284,65 @@ def knowledge_missing(ws: Path) -> bool:
 
 
 def _verdict(agent: str, m: Message) -> str | None:
-    """Cached classifier verdict of the message (people_classifier); None = use the regexes."""
-    if not m.message_id:
+    """Cached classifier verdict of THIS text of the message (people_classifier); None = use the regexes."""
+    if not m.message_id or m.message_id == "?":
         return None
     try:
         import people_classifier  # noqa: PLC0415
-        return people_classifier.cached_verdict(agent, m.message_id)
-    except (ImportError, OSError, ValueError):
+        return people_classifier.cached_verdict(agent, m.message_id, m.text)
+    except Exception:  # noqa: BLE001  fail-open: no verdict = the regexes decide
         return None
 
 
+def kinds_from(verdict: str | None, text: str) -> tuple[bool, bool]:
+    """(is correction, is teaching) by the policy: correction = model verdict, regex only without one; teaching = regex OR verdict."""
+    corr = verdict in ("correction", "both") if verdict else bool(is_correction(text))
+    return corr, bool(is_teaching(text)) or verdict in ("teaching", "both")
+
+
 def kinds_of(agent: str, m: Message) -> tuple[bool, bool]:
-    """(is correction, is teaching) of a tracked person's message: correction = classifier verdict, regex when none; teaching = regex OR verdict."""
-    v = _verdict(agent, m)
-    corr = v in ("correction", "both") if v else bool(is_correction(m.text))
-    return corr, bool(is_teaching(m.text)) or v in ("teaching", "both")
+    return kinds_from(_verdict(agent, m), m.text)
 
 
-def evaluate_kinds(ws: Path, transcript: Path) -> tuple[str, str, list[str]]:
-    """Return ("pass"|"block", detail, unrecorded kinds among "correction" / "teaching")."""
+def _safe_id(mid: str) -> str:
+    return re.sub(r"[^\w.-]", "_", mid)[:32] or "?"
+
+
+def evaluate_full(ws: Path, transcript: Path) -> tuple[str, str, list[str], str]:
+    """Return ("pass"|"block", log detail WITHOUT message text, unrecorded kinds, detail with the text for the agent's reminder)."""
     agent = agent_of(ws)
     people = load_people(ws)
     if not people:
-        return "pass", "agent not tracked", []
+        return "pass", "agent not tracked", [], ""
     msgs, turn = current_turn(_entries(transcript))
-    tracked = [m for m in msgs if m.user_id in people and len(m.text) >= 8]
+    tracked = [m for m in msgs if m.user_id in people and m.text.strip()]
     flags = {id(m): kinds_of(agent, m) for m in tracked}
     corr = [m for m in tracked if flags[id(m)][0]]
     teach = [m for m in tracked if flags[id(m)][1]]
     if not corr and not teach:
-        return "pass", "no tracked correction", []
+        return "pass", "no tracked correction", [], ""
     kinds: list[str] = []
     parts: list[str] = []
+    safe: list[str] = []
     if corr and not recorded(turn):
         kinds.append("correction")
         who = ", ".join(sorted({people[m.user_id] for m in corr}))
         parts.append(f"{who}: {corr[-1].text.replace(chr(10), ' ')[:160]}")
+        safe.append("correction msg " + ",".join(_safe_id(m.message_id) for m in corr))
     if teach and not recorded_teaching(turn):
         kinds.append("teaching")
         who = ", ".join(sorted({people[m.user_id] for m in teach}))
         parts.append(f"обучение, {who}: {teach[-1].text.replace(chr(10), ' ')[:160]}")
+        safe.append("teaching msg " + ",".join(_safe_id(m.message_id) for m in teach))
     if not kinds:
-        return "pass", "recorded", []
-    return "block", " | ".join(parts), kinds
+        return "pass", "recorded", [], ""
+    return "block", "; ".join(safe), kinds, " | ".join(parts)
+
+
+def evaluate_kinds(ws: Path, transcript: Path) -> tuple[str, str, list[str]]:
+    """Return ("pass"|"block", detail with the text for the reminder, unrecorded kinds). Do not write this detail to a log."""
+    verdict, safe, kinds, detail = evaluate_full(ws, transcript)
+    return verdict, detail or safe, kinds
 
 
 def evaluate(ws: Path, transcript: Path) -> tuple[str, str]:

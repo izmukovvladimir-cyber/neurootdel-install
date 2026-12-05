@@ -145,20 +145,32 @@ def tool(name: str, **inp) -> dict:
     return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": name, "input": inp}]}}
 
 
-def guard(text: str, mid: str, cache: str | None, extra: list[dict] | None = None, active: bool = False, people=True) -> str:
+def result(error: bool, tid: str = "t1") -> dict:
+    return {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "x", "is_error": error}]}}
+
+
+LAST_LOG = TMP / "lastlog"
+
+
+def guard(text: str, mid: str, cache: str | None, extra: list[dict] | None = None, active: bool = False, people=True,
+          env_extra: dict | None = None, body: str | None = None, sha_text: str | None = None) -> str:
     d = Path(tempfile.mkdtemp(dir=TMP))
     st = d / "state"
     wsg = workspace({ANNA: "Анна"} if people else None, agent="agent-g")
     env = {"PCG_STATE_DIR": str(st), "PCG_LOG": str(d / "log"), "PATH": "/usr/bin:/bin"}
     if cache:
         (st / "verdicts").mkdir(parents=True)
-        (st / "verdicts" / f"agent-g__{mid}.json").write_text(json.dumps({"verdict": cache, "sha": "x"}), encoding="utf-8")
-    body = f'<channel source="dashi-channel" chat_id="{ANNA}" user_id="{ANNA}" message_id="{mid}">\n{text}\n</channel>'
+        (st / "verdicts" / f"agent-g__{mid}.json").write_text(
+            json.dumps({"verdict": cache, "sha": pc._sha(text if sha_text is None else sha_text)}), encoding="utf-8")
+    if body is None:
+        body = f'<channel source="dashi-channel" chat_id="{ANNA}" user_id="{ANNA}" message_id="{mid}">\n{text}\n</channel>'
+    env.update(env_extra or {})
     entries = [{"type": "user", "message": {"role": "user", "content": body}}] + (extra or [])
     tr = d / "t.jsonl"
     tr.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n", encoding="utf-8")
     r = subprocess.run([sys.executable, str(HOOKS / "people-correction-guard.py"), str(wsg)],
                        input=json.dumps({"transcript_path": str(tr), "stop_hook_active": active}), text=True, capture_output=True, env=env)
+    LAST_LOG.write_text((d / "log").read_text(encoding="utf-8") if (d / "log").exists() else "", encoding="utf-8")
     return r.stdout
 
 
@@ -190,6 +202,77 @@ check("guard: STOP switch", r.returncode == 0 and r.stdout == "")
 r = subprocess.run([sys.executable, str(HOOKS / "people-correction-guard.py"), str(workspace({ANNA: "А"}))], input="garbage", text=True,
                    capture_output=True, env={"PCG_STATE_DIR": str(STOPD / "x"), "PATH": "/usr/bin:/bin"})
 check("guard: garbage stdin -> fail open", r.returncode == 0 and r.stdout == "")
+
+# ---- Codex round 1 (8 findings)
+# 1: the log holds the kind and the message id, never the message text
+out = guard(C, "7001", None)
+lg = LAST_LOG.read_text(encoding="utf-8")
+check("1 log: BLOCK line has kind + message id, no text", "BLOCK" in lg and "7001" in lg and "correction" in lg and "шрифты" not in lg and "Анна" not in lg)
+check("1 log: the reminder to the agent still carries the text", "шрифты" in out)
+# 2: same key and the same text hash in both hooks
+check("2 guard: verdict cached for ANOTHER text of the same id is ignored (regex)", '"decision": "block"' in guard(C, "7002", "none", sha_text="другой текст"))
+check("2 guard: verdict with the matching hash is used", guard(C, "7003", "none") == "")
+# 3: classified once for both kinds; an unstored verdict is dropped
+calls: list[str] = []
+real = pc.classify_message
+pc.classify_message = lambda agent, mid, name, text, model=None: calls.append(mid) or "both"
+corr_h, teach_h = pcd.find_all(ws, chan(ANNA, "Нашему бренду важно, чтобы лид-магнит давал результат за вечер", "7010"))
+check("3 detector: one model call per message for both kinds", calls == ["7010"] and len(corr_h) == 1 and len(teach_h) == 1)
+pc.classify_message = real
+m_ok = Mock('{"verdict":"none"}')
+check("3 classify: no message id -> no verdict, no model call", pc.classify_message("ag", "", "А", C, m_ok) is None and pc.classify_message("ag", "?", "А", C, m_ok) is None and m_ok.calls == 0)
+real_store = pc._store
+pc._store = lambda *a, **k: False
+check("3 classify: store failed -> None (regex in both hooks)", pc.classify_message("ag", "7011", "А", C, Mock('{"verdict":"none"}')) is None)
+pc._store = real_store
+no_id = chan(ANNA, C, "").replace(' message_id=""', "")
+check("3 detector: no message_id -> regex decides", len(pcd.find_hits(ws, no_id)) == 1)
+# 4: one parser, closed blocks only
+two = chan(ANNA, "Это не так, не меняй шрифты", "7020") + "\n" + chan(ANNA, "Смотри, я тебе объясню как у нас работает воронка", "7021")
+check("4 parser: all closed blocks", [m.message_id for m in core.parse_channels(two)] == ["7020", "7021"])
+unclosed = '<channel user_id="%s" message_id="7022">\nЭто не так, не меняй шрифты' % ANNA
+check("4 parser: unclosed block ignored by the parser and by the detector", core.parse_channels(unclosed) == [] and pcd.find_hits(ws, unclosed) == [])
+check("4 detector and guard parse the same text", [m.text for m in core.parse_channels(two)] == ["Это не так, не меняй шрифты", "Смотри, я тебе объясню как у нас работает воронка"])
+check("4 guard: unclosed block in the transcript -> pass", guard(C, "7023", None, body=unclosed) == "")
+check("4 guard: two blocks in one entry both counted", "Обучение" in guard(C, "7024", None, body=two) and "Правка человека" in guard(C, "7024", None, body=two))
+# 5: stop switch before the cache
+(STATE / "CLASSIFIER_STOP").touch()
+pc.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+pc._store("ag", "7030", C, "none", {})
+check("5 cached_verdict: CLASSIFIER_STOP -> None even with a cache entry", pc.cached_verdict("ag", "7030", C) is None)
+(STATE / "CLASSIFIER_STOP").unlink()
+check("5 cached_verdict: switch off -> entry readable", pc.cached_verdict("ag", "7030", C) == "none")
+check("5 guard: PCG_CLASSIFIER=0 -> cache 'none' ignored, regex blocks", '"decision": "block"' in guard(C, "7031", "none", env_extra={"PCG_CLASSIFIER": "0"}))
+# 6: tool_result error and exact path
+rules = "/x/.claude/core/PEOPLE_RULES.md"
+check("6 guard: failed write (tool_result error) does not count", '"decision": "block"' in guard(C, "7040", "correction", [tool("Edit", file_path=rules), result(True)]))
+check("6 guard: successful write counts", guard(C, "7041", "correction", [tool("Edit", file_path=rules), result(False)]) == "")
+check("6 guard: PEOPLE_RULES.md.bak does not count", '"decision": "block"' in guard(C, "7042", "correction", [tool("Edit", file_path=rules + ".bak")]))
+check("6 guard: KNOWLEDGE.md.bak does not count for a teaching", '"decision": "block"' in guard(K, "7043", "teaching", [tool("Write", file_path="/x/.claude/core/KNOWLEDGE.md.bak")]))
+check("6 guard: notcore/KNOWLEDGE.md does not count", '"decision": "block"' in guard(K, "7044", "teaching", [tool("Write", file_path="/x/.claude/xcore/KNOWLEDGE.md")]))
+check("6 guard: bash redirect to a .bak does not count", '"decision": "block"' in guard(C, "7045", "correction", [tool("Bash", command="echo x >> core/PEOPLE_RULES.md.bak")]))
+check("6 guard: bash redirect to the file counts", guard(C, "7046", "correction", [tool("Bash", command="echo x >> core/PEOPLE_RULES.md")]) == "")
+# 7: fail open
+bad_env = subprocess.run([sys.executable, "-c", "import people_classifier as p; print(p.TIMEOUT)"], cwd=HOOKS, text=True, capture_output=True,
+                         env={"PCG_CLASSIFIER_TIMEOUT": "abc", "PCG_STATE_DIR": str(STATE), "PATH": "/usr/bin:/bin"})
+check("7 bad PCG_CLASSIFIER_TIMEOUT -> default, import survives", bad_env.returncode == 0 and bad_env.stdout.strip() == "9.0")
+str_msg = {"type": "user", "message": "просто строка"}
+check("7 _human_text: message as a string -> None, no crash", core._human_text(str_msg) is None)
+check("7 guard: string messages in the transcript do not crash it (still blocks)",
+      '"decision": "block"' in guard(C, "7050", "correction", [{"type": "assistant", "message": "x"}, str_msg]))
+r = subprocess.run([sys.executable, str(HOOKS / "people-correction-guard.py"), str(workspace({ANNA: "А"}))],
+                   input=json.dumps({"transcript_path": "/nonexistent", "stop_hook_active": True}), text=True, capture_output=True,
+                   env={"PCG_STATE_DIR": str(STOPD / "y"), "PATH": "/usr/bin:/bin"})
+check("7 guard: stop_hook_active first -> pass", r.returncode == 0 and r.stdout == "")
+r = subprocess.run([sys.executable, str(HOOKS / "people-correction-detector.py"), str(workspace({ANNA: "А"}))],
+                   input=json.dumps({"prompt": 5}), text=True, capture_output=True, env={"PCG_STATE_DIR": str(STOPD / "z"), "PATH": "/usr/bin:/bin"})
+check("7 detector: odd prompt -> exit 0", r.returncode == 0 and r.stdout == "")
+# 8: short explicit corrections
+short = chan(ANNA, "Не пиши", "7060")
+check("8 detector: «Не пиши» (7 chars) is a correction by regex", len(pcd.find_hits(ws, short)) == 1)
+check("8 detector: short text never reaches the model", pc.classify_message("ag", "7061", "А", "Не пиши", Mock('{"verdict":"none"}')) is None)
+check("8 guard: «Исправь» blocks without a verdict", '"decision": "block"' in guard("Исправь", "7062", None))
+check("8 guard: «Спасибо» short and silent -> pass", guard("Спасибо", "7063", None) == "")
 
 print(f"\n{'OK' if not FAIL else 'FAILED'}: {FAIL} failed")
 sys.exit(1 if FAIL else 0)
