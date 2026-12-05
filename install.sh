@@ -60,6 +60,9 @@
 #   NEUROOTDEL_BRIEF_DIR          Where the client's brief and call transcripts lie, e.g.
 #                                 ~/knowledge/istochniki/ (empty = "бриф не передан")
 #   NEUROOTDEL_CORRECTION_GROUP_CHAT_IDS  Groups (-100...) where the owner's corrections are caught
+#   NEUROOTDEL_TRACKED_PEOPLE     People besides the owner whose corrections and explanations the agents
+#                                 write down, "<telegram id>=<name>,<id>=<name>"; seeds
+#                                 <workspace>/core/tracked_people.json when that file is absent (edit it later by hand)
 #   NEUROOTDEL_BACKUP_REPO        Owner's PRIVATE GitHub repo for the nightly off-server memory copy,
 #                                 git@github.com:<owner>/<repo>.git (kept on re-run; "" = copy off).
 #                                 Later or instead: sudo neurootdel-offsite-setup <repo>
@@ -3934,6 +3937,19 @@ setup_agent_hooks() {
     ok "Hooks on: ${user_settings} (all sessions), plugin settings of jarvis$([[ "$CODER_INSTALLED" == "1" ]] && echo " + coder")."
 }
 
+# _seed_tracked_people <workspace> -- <workspace>/core/tracked_people.json = {"people": {"<tg id>": "<name>"}}, written by the agent
+# user only when absent (a re-run keeps the hand-edited list). NEUROOTDEL_TRACKED_PEOPLE="id=Name,id=Name" fills it, else it is empty.
+_seed_tracked_people() {
+    local ws=$1 file="$1/core/tracked_people.json" json
+    as_agent test -f "$file" && return 0
+    json=$(jq -cn --arg s "${NEUROOTDEL_TRACKED_PEOPLE:-}" '{people: ($s | split(",")
+        | map(split("=") | select(length == 2) | {key: (.[0] | gsub("[ \t]"; "")), value: (.[1] | gsub("^ +| +$"; ""))}
+              | select((.key | test("^[0-9]+$")) and (.value | length > 0)))
+        | from_entries)}') || return 1
+    as_agent mkdir -p "${ws}/core" || return 1
+    printf '%s\n' "$json" | as_agent tee "$file" >/dev/null || return 1
+}
+
 # _setup_plugin_hooks <agent> <env_dir> <default_port> -- the per-agent hooks in
 # ~/.claude-lab/<agent>/.claude/dashi-plugin-claude-code/plugin/.claude/settings.json
 # (the service's cwd): correction capture, auto-recall, critical thinking, fact-check gate,
@@ -3953,6 +3969,12 @@ _setup_plugin_hooks() {
         local port
         port=$(sed -n 's/^TELEGRAM_WEBHOOK_PORT=\([0-9]*\)$/\1/p' "${env_dir}/channel.env" 2>/dev/null | tail -n 1)
         add_hook "$plugin_settings" UserPromptSubmit "" "python3 ${hooks}/correction-detector.py ${ws}" 10 || fail=1
+        # People besides the owner (core/tracked_people.json): their correction or explanation must be written down.
+        # The detector asks a small model once per message of a tracked person (cap 9 s, then regexes); empty list = silent.
+        _seed_tracked_people "$ws" || fail=1
+        add_hook "$plugin_settings" UserPromptSubmit "" "python3 ${hooks}/people-correction-detector.py ${ws}" 15 || fail=1
+        add_hook "$plugin_settings" Stop "" "python3 ${hooks}/people-correction-guard.py ${ws}" 10 || fail=1
+        add_hook "$plugin_settings" SessionStart "startup|clear" "python3 ${hooks}/day-review-hook.py" 10 || fail=1
         add_hook "$plugin_settings" UserPromptSubmit "" "python3 ${hooks}/auto-recall.py ${agent}" 10 || fail=1
         add_hook "$plugin_settings" UserPromptSubmit "" "python3 ${hooks}/critical-check.py" 5 || fail=1
         # The gate checks edits too; an entry of an earlier install (matcher reply only) is moved to the new matcher.
@@ -3964,6 +3986,8 @@ _setup_plugin_hooks() {
                                       | map(select((.hooks | type) != "array" or (.hooks | length) > 0)))
             else . end' --arg old mcp__dashi-channel__reply --arg cmd "$fact_cmd" || fail=1
         add_hook "$plugin_settings" PreToolUse 'mcp__dashi-channel__reply|mcp__dashi-channel__edit_message' "$fact_cmd" 10 || fail=1
+        # Skill and rules files hold only the current rule: no «ОТМЕНЕНО», no strikethrough, no dated diary headings.
+        add_hook "$plugin_settings" PreToolUse 'Edit|Write|MultiEdit' "python3 ${hooks}/skill-diary-guard.py" 10 || fail=1
         add_hook "$plugin_settings" Stop "" "TELEGRAM_FALLBACK_REPLY_URL='http://127.0.0.1:${port:-$default_port}/hooks/fallback-reply' ${AGENT_HOME}/.bun/bin/bun '${plugin_dir}/scripts/fallback-reply-hook.ts'" 30 \
             "^TELEGRAM_FALLBACK_REPLY_URL='http://127\\.0\\.0\\.1:[0-9]+/hooks/fallback-reply' $(_re_escape "${AGENT_HOME}/.bun/bin/bun") '$(_re_escape "${plugin_dir}/scripts/fallback-reply-hook.ts")'\$" || fail=1
         add_hook "$plugin_settings" SessionStart "" "python3 ${hooks}/learnings-engine.py ${ws} top" 10 || fail=1
@@ -4048,6 +4072,22 @@ install_memory_weight_cron() {
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 20 * * * * root /usr/bin/python3 ${GUARD_LIB_DIR}/memory_weight_watch.py --auto >> /var/log/${AGENT_USER}-memory-weight.log 2>&1
+CRON
+)"
+}
+
+# install_day_review_cron -- the nightly review of the day (lib/day_review.py): corrections of the owner and of the tracked people
+# of every channel agent become lessons in core/LEARNINGS.md, teachings go to core/KNOWLEDGE.md. Hourly; --auto runs once, in the
+# 03:xx hour of the owner's clock (before the 04:00 reset). A model error leaves the agent untouched; no candidates = no model call.
+install_day_review_cron() {
+    local st="${AGENT_HOME}/.claude-lab/shared/state/day-review"
+    as_agent mkdir -p "$st" || die "Could not create the day-review state dir as ${AGENT_USER}."
+    _install_cron_file "${AGENT_USER}-day-review" "$(cat <<CRON
+# ${INSTALL_TAG} v${INSTALLER_VERSION}: nightly day review (day_review.py --auto), once a day in the 03:xx hour of OWNER_TIMEZONE.
+# Stop: touch ${st}/STOP ; remove this file to uninstall. Log: ${st}/cron.log, the night summary: ${st}/log/<day>.md
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin:${AGENT_HOME}/.local/bin
+10 * * * * ${AGENT_USER} /usr/bin/flock -n ${st}/run.lock /usr/bin/python3 ${GUARD_LIB_DIR}/day_review.py --auto >> ${st}/cron.log 2>&1
 CRON
 )"
 }
@@ -4186,10 +4226,11 @@ CRON
     install_agents_guard_cron
     install_service_watch_cron "$shared_state"
     install_memory_weight_cron
+    install_day_review_cron
     install_auth_watch_cron
     install_root_requests_cron
     install_verify_command
-    ok "Guard installed in ${GUARD_LIB_DIR}; cron: /etc/cron.d/${AGENT_USER}-{agents-reset,memory-backup,memory-offsite,agents-guard,service-watch,memory-weight,auth-watch,root-requests}"
+    ok "Guard installed in ${GUARD_LIB_DIR}; cron: /etc/cron.d/${AGENT_USER}-{agents-reset,memory-backup,memory-offsite,agents-guard,service-watch,memory-weight,day-review,auth-watch,root-requests}"
 }
 
 # =============================================================================

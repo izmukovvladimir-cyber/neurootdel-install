@@ -242,7 +242,17 @@ check "hooks: coder precompact flush"   jqtrue "$CS" '[.hooks.PreCompact[].hooks
 check "hooks: jarvis still jarvis"      jqtrue "$JS" '[.hooks.UserPromptSubmit[].hooks[].command] | any(endswith("auto-recall.py jarvis"))'
 check "hooks: jarvis fallback port 8089" jqtrue "$JS" '[.hooks.Stop[].hooks[].command] | any(contains("127.0.0.1:8089/hooks/fallback-reply"))'
 setup_agent_hooks >/dev/null 2>&1
-check "hooks: re-run no duplicates"     jqtrue "$CS" '[.hooks.UserPromptSubmit[].hooks[].command] | (length == 5 and (unique | length) == 5)'
+check "hooks: re-run no duplicates"     jqtrue "$CS" '[.hooks.UserPromptSubmit[].hooks[].command] | (length == 6 and (unique | length) == 6)'
+check "hooks: people detector ws"       jqtrue "$CS" "[.hooks.UserPromptSubmit[].hooks[].command] | any(. == \"python3 ${GUARD_LIB_DIR}/hooks/people-correction-detector.py ${FAKE_HOME}/.claude-lab/coder/.claude\")"
+check "hooks: people guard on Stop"     jqtrue "$CS" "[.hooks.Stop[].hooks[].command] | any(. == \"python3 ${GUARD_LIB_DIR}/hooks/people-correction-guard.py ${FAKE_HOME}/.claude-lab/coder/.claude\")"
+check "hooks: day review at start"      jqtrue "$CS" '[.hooks.SessionStart[] | select(.matcher == "startup|clear") | .hooks[].command] | any(endswith("day-review-hook.py"))'
+check "people: empty list seeded"       jqtrue "${FAKE_HOME}/.claude-lab/coder/.claude/core/tracked_people.json" '.people == {}'
+printf '{"people": {"42": "Kept"}}\n' >"${FAKE_HOME}/.claude-lab/coder/.claude/core/tracked_people.json"
+NEUROOTDEL_TRACKED_PEOPLE="100:Нова, x=bad ,7=Иван" setup_agent_hooks >/dev/null 2>&1
+check "people: re-run keeps the hand list" jqtrue "${FAKE_HOME}/.claude-lab/coder/.claude/core/tracked_people.json" '.people == {"42": "Kept"}'
+rm -f "${FAKE_HOME}/.claude-lab/jarvis/.claude/core/tracked_people.json"
+NEUROOTDEL_TRACKED_PEOPLE="100=Нова, x=bad ,7=Иван,8=" setup_agent_hooks >/dev/null 2>&1
+check "people: env seeds id=name, bad pairs dropped" jqtrue "${FAKE_HOME}/.claude-lab/jarvis/.claude/core/tracked_people.json" '.people == {"100": "Нова", "7": "Иван"}'
 rm -rf "${PR}/plugin.moved"; mv "${PR}/plugin" "${PR}/plugin.moved"
 OUT=$(setup_agent_hooks 2>&1); RC=$?
 check "hooks: coder plugin missing -> fail" test "$RC" -ne 0
