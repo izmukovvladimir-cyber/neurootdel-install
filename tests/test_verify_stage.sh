@@ -350,9 +350,104 @@ if [[ "$(id -u)" -ne 0 ]]; then
     check "richard env unreadable: no ⚠ (proves nothing)" not out_has "⚠ Richard не ставился"
 fi
 
+# --- #2068 decision 2: TEAM installed for one client with only lead + richard (install.sh --roles) -----------
+# Jarvis, Coder and Auditor are not chosen: not installed (no workspace, no env), their absence is no ❌; the
+# Lead is checked; Richard on his GPT engine (after `mode gpt`) counts as running.
+TOKEN_L="555666777:LEAabcdefghijklmnopqrstuvwxyz0123456"
+roles_build() {
+    build intensive
+    rm -rf "$CR/jarvis" "$H/.claude-lab/jarvis"
+    sed -i 's/^CHANNEL_AGENTS=.*/CHANNEL_AGENTS=""/' "${LIB}/guard.conf"
+    printf 'TEAM_ROLES="lead,richard"\n' >>"${LIB}/guard.conf"
+    mkdir -p "$H/.hermes-lead"
+    printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_ALLOWED_USERS=%s\n' "$TOKEN_L" "$OWNER" >"$H/.hermes-lead/.env"
+    printf 'hermes-lead\nhermes-richard\n' >"${TDIR}/active"
+}
+roles_build; run
+check "roles lead,richard: exit 0"                   test "$RC" -eq 0
+check "roles lead,richard: no ❌"                    not grep -q "^❌" "${TDIR}/out"
+check "roles lead,richard: roles named"              out_has "Роли этого сервера (выбраны при установке): lead,richard"
+check "roles lead,richard: Jarvis not chosen, not checked" bash -c 'grep -qF "ℹ Jarvis не выбран" "$1" && ! grep -qF "Jarvis: сервис" "$1"' _ "${TDIR}/out"
+check "roles lead,richard: Coder not chosen"         out_has "ℹ Coder не выбран"
+check "roles lead,richard: Auditor not chosen"       out_has "ℹ Auditor не выбран"
+check "roles lead,richard: Lead checked, green"      out_has "✅ Руководитель: сервис hermes-lead (или claude-lead) работает"
+check "roles lead,richard: Lead bot getMe"           out_has "✅ Руководитель: свой бот отвечает Telegram (getMe)"
+check "roles lead,richard: Richard on hermes-richard counts" out_has "✅ Richard: сервис claude-richard работает"
+check "roles lead,richard: no memory rotation check (Jarvis' scripts)" not out_has "Ротация памяти"
+check "roles lead,richard: no lead token in the output" not grep -q 'LEAabc' "${TDIR}/out"
+roles_build; printf 'hermes-richard\n' >"${TDIR}/active"; run
+check "roles lead,richard, Lead down: exit 1"        test "$RC" -eq 1
+check "roles lead,richard, Lead down: ❌ named"       fails_with "Руководитель: сервис hermes-lead (или claude-lead) работает"
+roles_build; printf 'hermes-lead\n' >"${TDIR}/active"; run
+check "roles lead,richard, doctor down: ❌ Richard"   fails_with "Richard: сервис claude-richard работает"
+build; run
+check "no selection: no roles line, no Lead section" bash -c '! grep -qF "Роли этого сервера" "$1" && ! grep -qF "Руководитель" "$1"' _ "${TDIR}/out"
+
+# --- D3 (#2068): TEAM on GPT, engine-aware service checks ---------------------------------------------------
+# Roles on their GPT engines with no ChatGPT login yet: the GPT unit waits for the login = ⚠ with the reason, never
+# ❌; a Claude login that does not start the Claude unit, or a GPT unit that is not there at all, stays ❌.
+gpt_build() {   # gpt_build <claude login 0|1> <unit files 0|1>: five roles, nothing running, no ChatGPT login
+    build intensive; mkcoder; mkauditor
+    printf 'TEAM_ROLES="jarvis,coder,richard,auditor,lead"\n' >>"${LIB}/guard.conf"
+    mkdir -p "$H/.hermes-lead"; printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_ALLOWED_USERS=%s\n' "$TOKEN_L" "$OWNER" >"$H/.hermes-lead/.env"
+    echo '{"credential_pool":{}}' >"$H/.hermes/auth.json"
+    : >"${TDIR}/active"
+    mkdir -p "${ETC}/systemd/system" "${VARLIB}/neurootdel-install"
+    if [[ "${1:-0}" == 1 ]]; then mkdir -p "$H/.secrets"; echo 'CLAUDE_CODE_OAUTH_TOKEN=x' >"$H/.secrets/claude-oauth.env"; fi
+    if [[ "${2:-1}" == 1 ]]; then
+        local u
+        for u in hermes-auditor hermes-auditor-bridge hermes-lead; do : >"${ETC}/systemd/system/${u}.service"; done
+        printf 'role=jarvis unit=hermes-gpt state=incomplete missing=ChatGPT login (openai-codex in x)\nrole=coder unit=hermes-coder state=incomplete missing=ChatGPT login (openai-codex in x)\nrole=richard unit=hermes-richard state=incomplete missing=ChatGPT login (openai-codex in x)\n' \
+            >"${VARLIB}/neurootdel-install/dual-engine.status"
+    fi
+}
+gpt_build 0 1; run
+check "D3 GPT no logins: no ❌ at all (bots, files fine)"      not grep -q "^❌" "${TDIR}/out"
+check "D3 GPT no logins: exit 0"                               test "$RC" -eq 0
+check "D3 GPT no logins: the verdict does not say «установлен полностью»" bash -c '! grep -q "установлен полностью" "$1" && grep -q "роли не запущены до входа" "$1"' _ "${TDIR}/out"
+check "D3 GPT no logins: waiting roles named before the verdict" out_has "⏸ Не работают, пока не сделан вход"
+for w in "Jarvis: сервис hermes-gpt не запущен: нет входа ChatGPT" "Coder: сервис hermes-coder не запущен: нет входа ChatGPT" \
+         "Richard: сервис hermes-richard не запущен: нет входа ChatGPT" "Auditor: сервис hermes-auditor не запущен: нет входа ChatGPT" \
+         "Auditor: вход ChatGPT не сделан: нет входа ChatGPT" "Auditor: мост hermes-auditor-bridge не запущен: нет входа ChatGPT" \
+         "Руководитель: сервис hermes-lead не запущен: нет входа ChatGPT"; do
+    check "D3 GPT no logins: ⚠ ${w%%:*} ${w#*: }" out_has "⚠ ${w}"
+done
+check "D3 GPT no logins: no Claude unit name as a ❌ (channel-jarvis / channel-coder / claude-richard)" \
+    bash -c '! grep -E "^❌.*(channel-jarvis|channel-coder|claude-richard)" "$1"' _ "${TDIR}/out"
+gpt_build 0 1; printf 'hermes-gpt\n' >"${TDIR}/active"; run
+check "D3 Jarvis running on hermes-gpt: ✅"                    out_has "✅ Jarvis: сервис channel-jarvis работает"
+check "D3 Jarvis running on hermes-gpt: no ⚠ for it"           not out_has "Jarvis: сервис hermes-gpt не запущен"
+gpt_build 1 1; run
+check "D3 Claude login there, Claude units off: ❌ Jarvis"     fails_with "Jarvis: сервис channel-jarvis работает"
+check "D3 Claude login there, Claude units off: ❌ Coder"      fails_with "Coder: сервис channel-coder работает"
+check "D3 Claude login there, Claude units off: ❌ Richard"    fails_with "Richard: сервис claude-richard работает"
+check "D3 Claude login there: Auditor/Lead still ⚠ (GPT only)" bash -c 'grep -qF "⚠ Auditor: сервис hermes-auditor не запущен" "$1" && grep -qF "⚠ Руководитель: сервис hermes-lead не запущен" "$1"' _ "${TDIR}/out"
+gpt_build 0 0; run
+check "D3 no GPT unit and no status line: ❌ Jarvis"           fails_with "Jarvis: сервис channel-jarvis работает"
+check "D3 no GPT unit: ❌ Auditor service"                     fails_with "Auditor: сервис hermes-auditor работает"
+check "D3 no GPT unit: ❌ Auditor login"                       fails_with "Auditor: вход ChatGPT сделан"
+check "D3 no GPT unit: ❌ Auditor bridge"                      fails_with "Auditor: мост для задач от агентов работает"
+check "D3 no GPT unit: ❌ Lead"                                fails_with "Руководитель: сервис hermes-lead (или claude-lead) работает"
+gpt_build 0 1; mkdir -p "$H/.hermes-gpt"; echo '{"credential_pool":{"openai-codex":[{"x":1}]}}' >"$H/.hermes-gpt/auth.json"; run
+check "D3 logged in but the unit is off: ❌ again (not waiting for login)" fails_with "Jarvis: сервис channel-jarvis работает"
+
 # --- no guard.conf ---------------------------------------------------------------------------------
 OUT=$(PATH="${BIN}:${PATH}" NEUROOTDEL_GUARD_CONF="${TDIR}/none" bash "$V" 2>&1) && RC=0 || RC=$?
 check "no guard.conf: exit 2"                  test "$RC" -eq 2
+
+# --- #2068 G5: the GPT agents' memory in the nightly backup ---------------------------------------
+build intensive; mkcoder; mkauditor; run
+check "G5 hermes home, no archive yet: backup line ✅"  out_has "✅ Ночной бэкап берёт память GPT-агентов"
+mkdir -p "$H/.hermes-lead" "$H/backups/memory"; echo soul >"$H/.hermes-lead/SOUL.md"; touch -d '-1 hour' "$H/.hermes-lead/SOUL.md"
+tar -C "$H" -czf "$H/backups/memory/memory-20261217-0330.tar.gz" .hermes/SOUL.md
+run
+check "G5 newest archive misses ~/.hermes-lead/SOUL.md: ❌" fails_with "Ночной бэкап берёт память GPT-агентов"
+tar -C "$H" -czf "$H/backups/memory/memory-20261217-0331.tar.gz" .hermes/SOUL.md .hermes-lead/SOUL.md
+touch -d '+1 min' "$H/backups/memory/memory-20261217-0331.tar.gz"
+run
+check "G5 newest archive holds every Hermes SOUL.md: ✅" out_has "✅ Ночной бэкап берёт память GPT-агентов"
+build workshop; run
+check "G5 no Hermes home: no backup line"        not out_has "память GPT-агентов"
 check "no guard.conf: says what to do"         grep -q 'Запусти установщик снова' <<<"$OUT"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2329  # globals read by sourced fns, stubs called by main
-# --solo («Агент за вечер») without a Richard bot token, no root needed (decision #1902):
+# --solo («Агент за вечер») needs the doctor's (Richard's) bot token: without it the run stops before any step (#2068,
+# Vladimir 12741; was optional under decision #1902). No root needed:
 #   main --solo with stdin not a terminal (the buyer runs it through «!» in Claude Code) and no
-#   Richard token goes through step 5 with a warning, skips Richard's step and reaches the final
-#   notes; the full install still stops without his token. Steps that need root, the network or
+#   Richard token stops with "Доктор обязателен" before any step; with his token it goes on to his install;
+#   the full install still stops without his token. Steps that need root, the network or
 #   apt are stubbed; collect_inputs, install_richard, enable_services and final_instructions are real.
 # Run: bash tests/test_solo_no_richard.sh
 set -euo pipefail
@@ -47,7 +48,7 @@ run_main() {
         JARVIS_ENV_DIR="${CONFIG_ROOT}/jarvis"
         CODER_ENV_DIR="${CONFIG_ROOT}/coder"
         GUARD_LIB_DIR="${TDIR}/lib"
-        for fn in banner preflight azv_activate install_apt_deps require_step_packages install_node \
+        for fn in banner preflight azv_activate azv_state_lock install_apt_deps require_step_packages install_node \
                 ensure_agent_user check_node_for_agent install_claude_cli install_bun resolve_role_settings \
                 install_jarvis install_coder setup_global_claude install_skills azv_install_payload \
                 disable_superpowers install_superpowers install_sudoers install_memory_cron install_guard \
@@ -56,7 +57,9 @@ run_main() {
             eval "${fn}() { echo \"STEP ${fn}\"; }"
         done
         step() { echo "STEP-NO $1 $2"; }
-        systemctl() { echo "systemctl $*"; }
+        # `systemctl show` answers for the other-engine check of enable_services (Codex team r3 H1): no second engine
+        systemctl() { [[ "$1" == show ]] && { printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; return 0; }
+                      echo "systemctl $*"; }
         # Richard's real install needs root and pip: reaching it at all is the failure here.
         sudo() { echo "SUDO $*"; return 1; }
         tg_get_me() { printf '{"ok":true,"result":{"username":"bot_%s"}}' "${1%%:*}"; }
@@ -66,24 +69,33 @@ run_main() {
     printf 'rc=%s\n' "$?"
 }
 
-# --- --solo, no tty, Jarvis token only: Richard skipped, install reaches the end ---------------------
+# --- --solo, no tty, Jarvis token only, no Richard token: the doctor is mandatory (#2068, Vladimir 12741) ---
 OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="$TOKEN_J" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
 printf '%s\n' "$OUT" >"${TDIR}/solo.out"
-check "solo: rc 0"                              grep -qx 'rc=0' <<<"$OUT"
-check "solo: no stop on Richard's token"        not grep -q 'Richard needs its own bot' <<<"$OUT"
-check "solo: warns Richard is skipped"          grep -q 'Richard: no bot token -- Richard is skipped' <<<"$OUT"
-check "solo: warning names the env variable"    grep -q 'sudo NEUROOTDEL_RICHARD_BOT_TOKEN=<token> bash install.sh --solo' <<<"$OUT"
-check "solo: final notes have no claude-richard command" not grep -q 'claude-richard' <<<"$(sed -n '/Agent-native flow/,$p' <<<"$OUT")"
-check "solo: final notes do not send to Richard" not grep -q 'student messages Richard' <<<"$OUT"
-check "solo: step 7 says skipped"               grep -q 'Richard skipped: --solo without his bot token' <<<"$OUT"
-check "solo: Richard's pip install not run"     not grep -q '^SUDO ' <<<"$OUT"
-check "solo: no Richard unit written"           test ! -e "${TDIR}/richard/.env"
-check "solo: Richard not enabled"               grep -q 'claude-richard NOT enabled (no token)' <<<"$OUT"
-check "solo: steps after Richard run"           grep -q '^STEP install_team_refs$' <<<"$OUT"
-check "solo: final notes printed"               grep -q 'complete.  Agent-native flow' <<<"$OUT"
-check "solo: final notes say Richard not installed" grep -q 'Richard:   not installed: --solo without his bot' <<<"$OUT"
-check "solo: verify step reached last"          test "$(grep -E '^(STEP |rc=)' <<<"$OUT" | tail -n 2 | head -n 1)" = "STEP run_stage_verify"
-check "solo: no token printed"                  not grep -q 'AAHabc' <<<"$OUT"
+check "solo, no doctor token: rc 1"             grep -qx 'rc=1' <<<"$OUT"
+check "solo, no doctor token: says the doctor is mandatory" grep -q 'Доктор обязателен' <<<"$OUT"
+check "solo, no doctor token: names the env variable" grep -q 'NEUROOTDEL_RICHARD_BOT_TOKEN' <<<"$OUT"
+check "solo, no doctor token: refused before any step" not grep -q '^STEP ' <<<"$OUT"
+check "solo, no doctor token: no Richard skip any more" not grep -q 'Richard is skipped' <<<"$OUT"
+check "solo, no doctor token: final notes not reached" not grep -q 'complete.  Agent-native flow' <<<"$OUT"
+check "solo, no doctor token: no Richard unit written" test ! -e "${TDIR}/richard/.env"
+check "solo, no doctor token: no token printed" not grep -q 'AAHabc' <<<"$OUT"
+
+# --- --update of a server installed without the doctor (#1902): the guard lets it through, no doctor added ---
+guard_rc() {
+    (
+        export INSTALL_SH_SOURCED_FOR_TESTING=1 NEUROOTDEL_TEMPLATES_DIR="${REPO}/templates" NEUROOTDEL_INSTALLER_ROOT="$REPO"
+        unset NEUROOTDEL_RICHARD_BOT_TOKEN EDGELAB_RICHARD_BOT_TOKEN
+        # shellcheck disable=SC1091
+        source "${TDIR}/install.sh"
+        apply_install_names new
+        SOLO=1; UPDATE_MODE=$1; TEAM_ROLES_SEL=""
+        solo_doctor_guard
+    ) </dev/null >/dev/null 2>&1
+    echo $?
+}
+check "update, no doctor on the server: guard passes"  test "$(guard_rc 1)" = 0
+check "new solo, no doctor token: guard refuses"       test "$(guard_rc 0)" != 0
 
 # --- --solo with a Richard token: he is installed as before (reaches the real install) --------------
 OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="$TOKEN_J" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
@@ -115,14 +127,19 @@ final_notes() {
 OUT=$(final_notes 0)
 check "with Richard: systemctl names claude-richard" grep -q 'sudo systemctl enable .* claude-richard$' <<<"$OUT"
 check "with Richard: smoke-check names claude-richard" grep -q 'systemctl is-active claude-richard' <<<"$OUT"
-check "with Richard: student messages Richard"  grep -q 'student messages Richard:  @rich_bot' <<<"$OUT"
+check "with Richard: student messages Richard"  grep -q 'student messages the doctor:  @rich_bot' <<<"$OUT"
 check "with Richard: his .env line"             grep -q 'Richard: .*/richard/.env -- TELEGRAM_BOT_TOKEN' <<<"$OUT"
 
-# --- --solo without the Jarvis token either: no stop since #1920 a (tests/test_solo_no_jarvis.sh) -----
+# --- --solo without the Jarvis token and without the doctor's: the doctor stops it, not Jarvis (#1920 a stays) ---
 OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
-check "solo, no Jarvis token: rc 0"             grep -qx 'rc=0' <<<"$OUT"
-check "solo, no Jarvis token: no stop"          not grep -q 'Jarvis needs its own bot' <<<"$OUT"
-check "solo, no Jarvis token: Richard skipped"  grep -q 'Richard skipped: --solo without his bot token' <<<"$OUT"
+check "solo, no tokens: rc 1"                   grep -qx 'rc=1' <<<"$OUT"
+check "solo, no tokens: no stop on Jarvis"      not grep -q 'Jarvis needs its own bot' <<<"$OUT"
+check "solo, no tokens: stop names the doctor"  grep -q 'Доктор обязателен' <<<"$OUT"
+
+# --- --solo with the doctor's token, without Jarvis's: goes on to the doctor's install (no Jarvis stop) ---
+OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
+check "solo, doctor token only: no stop on Jarvis" not grep -q 'Jarvis needs its own bot' <<<"$OUT"
+check "solo, doctor token only: doctor bot verified" grep -q 'Richard bot verified: @bot_222333444' <<<"$OUT"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

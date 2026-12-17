@@ -5,7 +5,8 @@
 #   and the name only; the bot is made in ch. 8. Such a run goes through step 5 with a warning,
 #   leaves channel-jarvis off and reaches the final notes with a Russian how-to. A Jarvis token given
 #   or already on this server keeps the old path; the full install still stops without it.
-#   Steps that need root, the network or apt are stubbed; collect_inputs, install_richard,
+#   --solo always comes with the doctor (#2068, Vladimir 12741): every --solo run here gives his token.
+#   Steps that need root, the network or apt are stubbed (install_richard too); collect_inputs,
 #   enable_services and final_instructions are real.
 # Run: bash tests/test_solo_no_jarvis.sh
 set -euo pipefail
@@ -49,7 +50,7 @@ run_main() {
         JARVIS_ENV_DIR="${CONFIG_ROOT}/jarvis"
         CODER_ENV_DIR="${CONFIG_ROOT}/coder"
         GUARD_LIB_DIR="${TDIR}/lib"
-        for fn in banner preflight azv_activate install_apt_deps require_step_packages install_node \
+        for fn in banner preflight azv_activate azv_state_lock azv_tariff_gate team_prep_begin team_prep_finish install_richard install_lead install_second_engines install_skills_index install_apt_deps require_step_packages install_node \
                 ensure_agent_user check_node_for_agent install_claude_cli install_bun resolve_role_settings \
                 install_jarvis install_coder setup_global_claude install_skills azv_install_payload \
                 disable_superpowers install_superpowers install_sudoers install_memory_cron install_guard \
@@ -58,7 +59,9 @@ run_main() {
             eval "${fn}() { echo \"STEP ${fn}\"; }"
         done
         step() { echo "STEP-NO $1 $2"; }
-        systemctl() { echo "systemctl $*"; }
+        # `systemctl show` answers for the other-engine check of enable_services (Codex team r3 H1): no second engine
+        systemctl() { [[ "$1" == show ]] && { printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; return 0; }
+                      echo "systemctl $*"; }
         # Richard's real install needs root and pip: reaching it at all is the failure here.
         sudo() { echo "SUDO $*"; return 1; }
         tg_get_me() { printf '{"ok":true,"result":{"username":"bot_%s"}}' "${1%%:*}"; }
@@ -69,7 +72,7 @@ run_main() {
 }
 
 # --- --solo, no tty, no tokens at all (the guide's command): install reaches the end --------------
-OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
+OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
 printf '%s\n' "$OUT" >"${TDIR}/solo.out"
 check "solo, no Jarvis token: rc 0"                 grep -qx 'rc=0' <<<"$OUT"
 check "solo, no Jarvis token: no stop on its bot"   not grep -q 'Jarvis needs its own bot' <<<"$OUT"
@@ -78,33 +81,33 @@ check "solo, no Jarvis token: Jarvis still installed" grep -q '^STEP install_jar
 check "solo, no Jarvis token: unit not enabled"     grep -q 'channel-jarvis NOT enabled (no token)' <<<"$OUT"
 check "solo, no Jarvis token: no systemctl enable"  not grep -q '^systemctl enable channel-jarvis' <<<"$OUT"
 check "solo, no Jarvis token: final notes printed"  grep -q 'complete.  Agent-native flow' <<<"$OUT"
-check "solo, no Jarvis token: RU line names @BotFather" grep -q 'Jarvis: бот пока не подключён.*@BotFather' <<<"$OUT"
+check "solo, no Jarvis token: RU line names @BotFather" grep -q 'Основной агент: бот пока не подключён.*@BotFather' <<<"$OUT"
 check "solo, no Jarvis token: RU line names channel.env" grep -q "TELEGRAM_BOT_TOKEN=<токен> в ${TDIR}/etc/jarvis/channel.env" <<<"$OUT"
 check "solo, no Jarvis token: RU line enable --now" grep -q 'systemctl enable --now channel-jarvis' <<<"$OUT"
 check "solo, no Jarvis token: verify step reached last" test "$(grep -E '^(STEP |rc=)' <<<"$OUT" | tail -n 2 | head -n 1)" = "STEP run_stage_verify"
 
 # --- --solo, no tty, Jarvis token in env: unchanged, no RU how-to -----------------------------------
-OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="$TOKEN_J" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
+OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="$TOKEN_J" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
 check "solo + Jarvis token: rc 0"                   grep -qx 'rc=0' <<<"$OUT"
 check "solo + Jarvis token: bot verified"           grep -q 'Jarvis bot verified: @bot_123456789' <<<"$OUT"
 check "solo + Jarvis token: no skip warning"        not grep -q 'Jarvis: no bot token' <<<"$OUT"
-check "solo + Jarvis token: no RU how-to"           not grep -q 'Jarvis: бот пока не подключён' <<<"$OUT"
+check "solo + Jarvis token: no RU how-to"           not grep -q 'Основной агент: бот пока не подключён' <<<"$OUT"
 check "solo + Jarvis token: no token printed"       not grep -q 'AAHabc' <<<"$OUT"
 
 # --- --solo, no tty, token already on this server (re-install, Simona's case): kept ----------------
 mkdir -p "${TDIR}/etc/jarvis"
 printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_ALLOWED_USER_IDS=42\n' "$TOKEN_J" >"${TDIR}/etc/jarvis/channel.env"
-OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
+OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
 check "solo, kept token: rc 0"                      grep -qx 'rc=0' <<<"$OUT"
 check "solo, kept token: kept and checked"          grep -q 'Jarvis: bot token kept from this server (checked)' <<<"$OUT"
 check "solo, kept token: no skip warning"           not grep -q 'Jarvis: no bot token' <<<"$OUT"
 check "solo, kept token: unit enabled"              grep -q '^systemctl enable channel-jarvis.service' <<<"$OUT"
-check "solo, kept token: no RU how-to"              not grep -q 'Jarvis: бот пока не подключён' <<<"$OUT"
+check "solo, kept token: no RU how-to"              not grep -q 'Основной агент: бот пока не подключён' <<<"$OUT"
 check "solo, kept token: no token printed"          not grep -q 'AAHabc' <<<"$OUT"
 rm -f "${TDIR:?}/etc/jarvis/channel.env"
 
 # --- --solo, bad Jarvis token given: still a stop (a given token is checked) -------------------------
-OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="nope" NEUROOTDEL_RICHARD_BOT_TOKEN="" run_main --solo)
+OUT=$(NEUROOTDEL_JARVIS_BOT_TOKEN="nope" NEUROOTDEL_RICHARD_BOT_TOKEN="$TOKEN_R" run_main --solo)
 check "solo + bad Jarvis token: stop"               grep -qx 'rc=1' <<<"$OUT"
 check "solo + bad Jarvis token: says format"        grep -q 'Jarvis token format invalid' <<<"$OUT"
 

@@ -1,0 +1,20 @@
+# SOLO GPT artifact: the ONLY files that ship (one repo path per line; build-solo-gpt.sh copies exactly these).
+# Anything not listed here, in particular every TEAM / AGENCY component, never reaches the artifact.
+install.sh
+lib/gpt-only-profile.sh
+lib/gpt_ownership.py
+lib/gpt-only/guard_conf.py
+lib/hermes-memory-flush.py
+lib/hermes-session-reset.py
+lib/hermes-auditor-reset.sh
+lib/solo-gpt-license.sh
+templates/gpt-only-SOUL.md
+templates/gpt-only-DOCTOR.md
+templates/hermes-soul-onboarding.md
+templates/hermes-skills/onboarding/SKILL.md
+templates/hermes-skills/onboarding/references/brief-bank.md
+templates/hermes-gpt.service
+templates/hermes-plugins/factcheck/plugin.yaml
+templates/hermes-plugins/factcheck/__init__.py
+templates/hermes-plugins/secretguard/plugin.yaml
+templates/hermes-plugins/secretguard/__init__.py

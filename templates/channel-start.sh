@@ -20,6 +20,49 @@ else
     unset TELEGRAM_EXPECTED_BOT_ID
 fi
 
+# Claude token login (#2068): the unit names the role's closed env file; it is checked and read HERE, as the role,
+# with the same rules as the installer's check (no symlink, regular file of this uid, mode 600 or stricter, dir not
+# group/world-writable and owned by this uid or root). A file that fails is ignored with one line in the journal;
+# the value is never printed.
+if [[ -n "${NEUROOTDEL_CLAUDE_TOKEN_FILE:-}" ]]; then
+    read -r -d '' _tok_py <<'PYCHECK' || true
+import os, re, stat, sys
+path, uid = sys.argv[1], int(sys.argv[2])
+try:
+    ds = os.lstat(os.path.dirname(path))
+    if not stat.S_ISDIR(ds.st_mode) or ds.st_uid not in (uid, 0) or ds.st_mode & 0o022:
+        sys.exit(1)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as fh:
+    st = os.fstat(fh.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o177 or st.st_size > (1 << 16):
+        sys.exit(1)
+    data = fh.read(1 << 16)
+try:
+    text = data.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+val = None
+for line in text.splitlines():
+    m = re.match(r"\s*CLAUDE_CODE_OAUTH_TOKEN\s*=(.*)$", line)
+    if m:
+        val = m.group(1).strip()
+if val and len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+    val = val[1:-1]
+if val is None or not re.fullmatch(r"\S+", val):
+    sys.exit(1)
+sys.stdout.write(val)
+PYCHECK
+    if _oauth=$(python3 -I -c "$_tok_py" "$NEUROOTDEL_CLAUDE_TOKEN_FILE" "$(id -u)") && [[ -n "$_oauth" ]]; then
+        export CLAUDE_CODE_OAUTH_TOKEN="$_oauth"
+    else
+        echo "channel-start: the Claude token file failed its checks; starting without it" >&2
+    fi
+    unset _oauth _tok_py NEUROOTDEL_CLAUDE_TOKEN_FILE
+fi
+
 # Dedicated tmux server per agent, and ExecStart runs only while the unit is
 # not active: any server still on this socket is a leftover, and it would give
 # the new session its OLD environment (old token, old id). Start clean.

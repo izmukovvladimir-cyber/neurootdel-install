@@ -212,7 +212,10 @@ as_agent() { "$@"; }
 
 # --- services: started only after the ChatGPT login ---------------------------------------------------
 SCALLS="${TDIR}/systemctl.calls"; : >"$SCALLS"
-systemctl() { printf '%s\n' "$*" >>"$SCALLS"; return 0; }
+# read-only `systemctl show` (the other-engine check of enable_services, Codex team r3 H1): the unit is unknown
+# to systemd (no second engine here), not logged
+systemctl() { [[ "$1" == show ]] && { printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; return 0; }
+              printf '%s\n' "$*" >>"$SCALLS"; return 0; }
 _retire_legacy_gateway() { return 0; }
 RICHARD_BOT_TOKEN=""; CODER_INSTALLED=0; AUDITOR_INSTALLED=1
 enable_services >/dev/null 2>&1

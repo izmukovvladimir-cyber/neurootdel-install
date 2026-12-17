@@ -200,7 +200,17 @@ check "cron: no CRON_TZ"                     bash -c '! grep -q CRON_TZ "$0"' "$
 check "cron: state dirs made"                test -d "${H}/.claude-lab/shared/state/disk-clean" -a -d "${H}/.claude-lab/shared/state/claude-usage"
 install() { :; }
 OPERATOR_TIMEZONE=Europe/Moscow install_memory_weight_cron
+# #2068 D3: every-minute jobs never pile up (85 copies of agents-guard.py on a loaded 2-CPU host): flock -n in the line
+install_agents_guard_cron
+install_root_requests_cron
 unset -f install
+GF="${TDIR}/cron-neurootdel-agents-guard"
+check "guard cron: single instance (flock -n on its own lock)" \
+    grep -qE '^\* \* \* \* \* root /usr/bin/flock -n /run/neurootdel-agents-guard\.lock /usr/bin/python3 /usr/local/lib/neurootdel/agents-guard\.py ' "$GF"
+check "guard cron: lock is not the script's own state lock (that one would make it exit at once)" \
+    bash -c '! grep -v "^#" "$0" | grep -q "neurootdel-guard/\.lock"' "$GF"
+check "every-minute cron lines all carry flock -n" \
+    bash -c 'n=0; for f in "$@"; do while IFS= read -r l; do n=$((n+1)); [[ "$l" == *"/usr/bin/flock -n "* ]] || exit 1; done < <(grep -E "^\* \* \* \* \* " "$f"); done; [[ $n -ge 2 ]]' _ "${TDIR}"/cron-*
 WF="${TDIR}/cron-neurootdel-memory-weight"
 check "weight cron: file written"            test -s "$WF"
 check "weight cron: hourly --auto as root"  grep -qE '^20 \* \* \* \* root /usr/bin/python3 /usr/local/lib/neurootdel/memory_weight_watch.py --auto ' "$WF"

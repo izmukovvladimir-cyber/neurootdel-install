@@ -80,6 +80,10 @@ conflict core/rules.md wins. Your own changes go to core/rules.md, not here.
 ## Restarts
 - Never restart your own service directly. Ask for it: `echo <agent> > /tmp/channel-restart-request`;
   the guard restarts it quietly when the turn is over.
+- Work longer than a few minutes (render, build, download, script): start it with
+  `python3 {{LIB}}/agent-run.py start "$AGENT_ID" <name> --next "<step after it>" -- <command>`, never with
+  nohup or `&`: a restart or session reset kills everything inside your service, an agent-run job survives it.
+  The next session is told once what ended and the step you named; `agent-run.py list "$AGENT_ID" --open` shows it.
 
 ## Deliver the whole thing, never a stub
 - A partial output is a broken output. Asked for a full file, deliver the full file; asked for five items,

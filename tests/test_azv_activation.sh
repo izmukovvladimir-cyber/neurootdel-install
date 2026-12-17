@@ -34,10 +34,17 @@ EVIL_KEY="AZV-EVIL-0000-0000-0003"
 LINK_KEY="AZV-LINK-0000-0000-0004"
 
 cat > "${TDIR}/server.py" <<'PY'
-import io, json, sys, tarfile
+import importlib.util, io, json, sys, tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 LOG = sys.argv[1]
+# receipts are signed by the server copy's own code with a throwaway key (#2068)
+spec = importlib.util.spec_from_file_location("agent_activate", sys.argv[2])
+A = importlib.util.module_from_spec(spec)
+sys.modules["agent_activate"] = A
+spec.loader.exec_module(A)
+PRIV = Path(sys.argv[3])
 
 def tgz(entries):
     buf = io.BytesIO()
@@ -61,7 +68,10 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         with open(LOG, "ab") as f:
             f.write(body + b"\n")
-        key = json.loads(body).get("key", "")
+        req = json.loads(body)
+        key = req.get("key", "")
+        if A.normalize_key(key):
+            self.receipt = A.sign_receipt(A.receipt_payload(A.normalize_key(key), req["machine_hash"], "SOLO"), PRIV)
         if key == "AZV-GOOD-0000-0000-0001":
             self.reply(200, tgz([("soul/CLAUDE.md", "f", "# Душа\n"),
                                  ("soul/rules.md", "f", "# Правила\n"),
@@ -82,6 +92,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if code == 200 and getattr(self, "receipt", ""):
+            self.send_header("X-AZV-Receipt", self.receipt)
         self.end_headers()
         self.wfile.write(data)
 
@@ -92,7 +104,13 @@ PY
 
 REQ_LOG="${TDIR}/requests.log"
 : > "$REQ_LOG"
-exec 3< <(python3 "${TDIR}/server.py" "$REQ_LOG")
+# throwaway Ed25519 pair; the installer copy under test trusts only this public key
+openssl genpkey -algorithm ed25519 -out "${TDIR}/receipt.key" 2>/dev/null
+mkdir -p "${TDIR}/inst/lib"
+openssl pkey -in "${TDIR}/receipt.key" -pubout -out "${TDIR}/inst/lib/azv-receipt.pub" 2>/dev/null
+cp "${REPO}/lib/azv-receipt.py" "${TDIR}/inst/lib/azv-receipt.py"
+export NEUROOTDEL_INSTALLER_ROOT="${TDIR}/inst"
+exec 3< <(python3 "${TDIR}/server.py" "$REQ_LOG" "${REPO}/server-copy/agent-activate.py" "${TDIR}/receipt.key")
 SERVER_PID=$!
 read -r PORT <&3
 
@@ -110,6 +128,7 @@ run_step() {
         export NEUROOTDEL_AZV_KEY="$key"
         export NEUROOTDEL_AZV_STAGE_DIR="${TDIR}/${out}/stage"
         export NEUROOTDEL_AZV_AGENT_DIR="${TDIR}/${out}/agent/azv"
+        export NEUROOTDEL_AZV_LICENSE_DIR="${TDIR}/${out}/license"
         mkdir -p "${TDIR}/${out}"
         # shellcheck disable=SC1091
         source "${REPO}/install.sh"
@@ -239,8 +258,8 @@ rc=$(NEUROOTDEL_AZV_MACHINE_ID_FILE="${TDIR}/nope" run_step nomid "$GOOD_KEY" az
 check "no machine-id: non-zero exit" test "$rc" != 0
 
 # --- main(): without --solo the old order is untouched, with --solo the key comes first
-STEPS=(banner preflight install_apt_deps require_step_packages install_node ensure_agent_user
-       check_node_for_agent install_claude_cli install_bun collect_inputs resolve_role_settings install_jarvis install_coder
+STEPS=(azv_engine_guard banner preflight install_apt_deps require_step_packages install_node ensure_agent_user
+       check_node_for_agent install_claude_cli install_bun collect_inputs resolve_role_settings azv_tariff_gate install_jarvis install_coder
        install_richard setup_global_claude install_skills install_superpowers install_sudoers
        install_memory_cron install_guard install_group_watch install_auditor setup_agent_hooks install_team_refs enable_services report_claude_plan final_instructions run_stage_verify azv_activate azv_install_payload disable_superpowers)
 trace_main() {
@@ -255,11 +274,11 @@ trace_main() {
 }
 plain=$(trace_main | tr '\n' ' ')
 solo=$(trace_main --solo | tr '\n' ' ')
-expected_plain="banner preflight install_apt_deps require_step_packages install_node ensure_agent_user check_node_for_agent install_claude_cli install_bun collect_inputs resolve_role_settings install_jarvis install_coder install_richard setup_global_claude install_skills install_superpowers install_sudoers install_memory_cron install_guard install_group_watch install_auditor setup_agent_hooks install_team_refs enable_services report_claude_plan final_instructions run_stage_verify "
+expected_plain="azv_engine_guard banner preflight install_apt_deps require_step_packages install_node ensure_agent_user check_node_for_agent install_claude_cli install_bun collect_inputs resolve_role_settings azv_tariff_gate install_jarvis install_coder install_richard setup_global_claude install_skills install_superpowers install_sudoers install_memory_cron install_guard install_group_watch install_auditor setup_agent_hooks install_team_refs enable_services report_claude_plan final_instructions run_stage_verify "
 check "no --solo: old step order unchanged" test "$plain" = "$expected_plain"
-check "no --solo: activation never runs" test "${plain/azv_/}" = "$plain"
+check "no --solo: activation never runs" bash -c '! grep -qE "azv_activate|azv_install_payload" <<<"$0"' "$plain"
 check "--solo: activation right after preflight" \
-    test "${solo:0:40}" = "banner preflight azv_activate install_ap"
+    test "${solo:0:57}" = "azv_engine_guard banner preflight azv_activate install_ap"
 check "--solo: payload installed after skills" \
     grep -qF "install_skills azv_install_payload disable_superpowers install_sudoers" <<<"$solo"
 check "--solo: Superpowers not installed" \

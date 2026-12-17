@@ -21,6 +21,10 @@ check() {
     fi
 }
 
+# throwaway Ed25519 pair for the tariff receipts of section 9 (#2068)
+openssl genpkey -algorithm ed25519 -out "${TDIR}/receipt.key" 2>/dev/null
+openssl pkey -in "${TDIR}/receipt.key" -pubout -out "${TDIR}/receipt.pub" 2>/dev/null
+
 TOKEN_OLD="123456789:AAOLD_token_value_must_never_show_0001"
 TOKEN_NEW="123456789:AANEW_token_value_must_never_show_0002"
 
@@ -32,6 +36,9 @@ make_server() {
         "${sb}/lib/hooks" "${sb}/etc/jarvis" "${sb}/stage/soul" "${sb}/systemd" "${sb}/crond" \
         "${sb}/inst/templates" "${sb}/inst/lib" "${sb}/backups" "${sb}/state"
     cp "${REPO}/lib/azv-update.py" "${sb}/inst/lib/azv-update.py"
+    cp "${REPO}/lib/azv-receipt.py" "${sb}/inst/lib/azv-receipt.py"
+    cp "${TDIR}/receipt.pub" "${sb}/inst/lib/azv-receipt.pub"
+    printf 'update-test-machine-%s\n' "${sb##*/}" > "${sb}/machine-id"
     printf '# Rules\n\n- Old installer line for {{USER_NAME}}.\n- New installer line.\n{{BRIEF_LINE}}\n' > "${sb}/inst/templates/rules.md"
     printf '# Rules\n\n- Old installer line for Костя.\n- Владелец: отвечай коротко, без списков.\n' > "${ws}/core/rules.md"
     printf '# handoff\n- открыто: позвонить Ивану\n' > "${ws}/core/hot/handoff.md"
@@ -58,7 +65,7 @@ make_server() {
 read -r -d '' PRELUDE <<'CHILD' || true
 set -euo pipefail
 export INSTALL_SH_SOURCED_FOR_TESTING=1
-source "$REPO/install.sh"
+source "${INSTALL_SH:-$REPO/install.sh}"   # INSTALL_SH: another installer under the same checks
 apply_install_names new
 AGENT_USER=agent
 AGENT_HOME="$SB/home"; GUARD_LIB_DIR="$SB/lib"; CONFIG_ROOT="$SB/etc"; JARVIS_ENV_DIR="$SB/etc/jarvis"
@@ -67,6 +74,8 @@ SUDOERS_FILE="$SB/none"; APT_WRAPPER_BIN="$SB/none"; VERIFY_BIN="$SB/none"; OFFS
 UPDATE_RICHARD_DIR="$SB/richard"; INSTALLER_ROOT="$SB/inst"
 UPDATE_BACKUP_ROOT="$SB/backups"; UPDATE_LAST_FILE="$SB/state/last-update"; UPDATE_SYSTEMD_DIR="$SB/systemd"
 UPDATE_CRON_DIR="$SB/crond"; UPDATE_CRONTAB_DIR="$SB/crontabs"; UPDATE_REQUIRE_ROOT=0
+AZV_LICENSE_DIR="$SB/license"; AZV_MACHINE_ID_FILE="$SB/machine-id"
+AZV_MODE_FILE="$SB/modestate/mode"; INSTALL_STATE_ROOT="$SB/state"
 systemctl() {   # remembers which units run: $SB/active (channel-jarvis runs at first)
     printf 'systemctl %s\n' "$*" >> "$SB/systemctl.log"
     case "$1" in
@@ -84,7 +93,7 @@ CHILD
 
 run() {   # run <sandbox> <commands...>
     local sb=$1; shift
-    SB="$sb" REPO="$REPO" bash -c "${PRELUDE}"$'\n'"$*" 2>&1
+    SB="$sb" REPO="$REPO" INSTALL_SH="${INSTALL_SH:-}" bash -c "${PRELUDE}"$'\n'"$*" 2>&1
 }
 
 # simulate_update <sandbox> -- what the --solo re-run does to an installed agent.
@@ -282,6 +291,382 @@ check "abort+rollback: the half update's file removed" test ! -e "${SB5}/lib/hoo
 check "abort+rollback: a note the agent wrote after the abort stays" test -f "${SB5}/home/.claude-lab/jarvis/.claude/core/hot/new-note.md"
 out=$(run "$SB1" "UPDATE_MODE=1; UPDATE_DIR='$UDIR'; UPDATE_DONE=1; _update_abort; echo QUIET")
 check "abort: silent after a finished update" test "$out" = QUIET
+
+# --- 9. tariff receipt (#2068): update with a valid receipt, a tampered one refused, rollback restores it ------
+put_receipt() {   # <sandbox> <tariff> [server id] -- what the activation server signs for this sandbox's machine
+    python3 - "${REPO}/server-copy/agent-activate.py" "${TDIR}/receipt.key" "$1" "$2" "${3:-}" <<'PY'
+import base64, hashlib, importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("agent_activate", sys.argv[1]); A = importlib.util.module_from_spec(spec)
+sys.modules["agent_activate"] = A; spec.loader.exec_module(A)
+sb, tariff = Path(sys.argv[3]), sys.argv[4]
+mid = "".join((sb / "machine-id").read_text().split())
+server = sys.argv[5] or hashlib.sha256((mid + "agent-za-vecher-v1").encode()).hexdigest()
+(sb / "license").mkdir(exist_ok=True)
+(sb / "license" / "receipt.json").write_bytes(base64.b64decode(A.sign_receipt(
+    A.receipt_payload("AZV-TEST-0000-0000-0001", server, tariff), Path(sys.argv[2]))))
+(sb / "license" / "tariff").write_text(tariff + "\n")
+(sb / "license" / "key.sha256").write_text(A.key_hash("AZV-TEST-0000-0000-0001") + "\n")
+PY
+}
+sb_manifest() {   # <sandbox> -- sha256 of every file the installer may touch, one line
+    ( cd "$1" && find home lib etc license stage systemd crond crontabs -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-16 )
+}
+SBR="${TDIR}/s20"; make_server "$SBR"; put_receipt "$SBR" SOLO
+R0=$(sha256sum < "${SBR}/license/receipt.json"); M0=$(sb_manifest "$SBR")
+rc=0; out=$(run "$SBR" 'update_prepare') || rc=$?
+UDR=$(cat "${SBR}/state/last-update" 2>/dev/null || true)
+check "receipt: update with a valid receipt starts (rc 0, copy made)" bash -c "[[ $rc == 0 && -s '${UDR}/files.tgz' ]]"
+check "receipt: the copy holds the receipt and the tariff file" \
+    bash -c "tar -tzf '${UDR}/files.tgz' | grep -q 'license/receipt.json' && tar -tzf '${UDR}/files.tgz' | grep -q 'license/tariff'"
+simulate_update "$SBR"; put_receipt "$SBR" TEAM          # the activation of the update run brought a new receipt
+out=$(run "$SBR" "UPDATE_MODE=1; UPDATE_DIR='$UDR'; update_check; update_finish")
+check "receipt: update finishes with 0 problems (licence dir is the installer's)" grep -q 'problems=0' <<<"$out"
+check "receipt: after the update the tariff is the new receipt's" test "$(cat "${SBR}/license/tariff")" = TEAM
+M1=$(sb_manifest "$SBR")
+run "$SBR" "update_rollback '$UDR'" >/dev/null
+check "receipt: rollback returns the previous receipt byte for byte" test "$(sha256sum < "${SBR}/license/receipt.json")" = "$R0"
+check "receipt: rollback returns the previous tariff file" test "$(cat "${SBR}/license/tariff")" = SOLO
+check "receipt: sha manifest after rollback = before update (and differed after it)" bash -c "[[ '$(sb_manifest "$SBR")' == '$M0' && '$M1' != '$M0' ]]"
+printf 'receipt manifest: before=%s after-update=%s after-rollback=%s\n' "$M0" "$M1" "$(sb_manifest "$SBR")"
+
+refused_update() {   # <sandbox> <name>: update_prepare must refuse with nothing copied or stopped
+    local sb=$1 o rc=0
+    : > "${sb}/systemctl.log"
+    o=$(run "$sb" 'update_prepare') || rc=$?
+    check "receipt: $2: update refused (rc != 0)" test "$rc" != 0
+    check "receipt: $2: says the receipt is not accepted" grep -q 'Квитанция тарифа не принята' <<<"$o"
+    check "receipt: $2: no copy made" test -z "$(ls -A "${sb}/backups")"
+    check "receipt: $2: nothing stopped" bash -c "! grep -q stop '${sb}/systemctl.log'"
+}
+SBT="${TDIR}/s21"; make_server "$SBT"; put_receipt "$SBT" SOLO; printf 'AGENCY\n' > "${SBT}/license/tariff"
+refused_update "$SBT" "edited tariff file"
+SBT2="${TDIR}/s22"; make_server "$SBT2"; put_receipt "$SBT2" SOLO
+python3 - "${SBT2}/license/receipt.json" <<'PY'
+import base64, json, sys
+d = json.load(open(sys.argv[1])); b = json.loads(base64.b64decode(d["payload"])); b["tariff"] = "AGENCY"
+d["payload"] = base64.b64encode(json.dumps(b, sort_keys=True, separators=(",", ":")).encode()).decode()
+open(sys.argv[1], "w").write(json.dumps(d))
+PY
+printf 'AGENCY\n' > "${SBT2}/license/tariff"
+refused_update "$SBT2" "edited receipt"
+SBT3="${TDIR}/s23"; make_server "$SBT3"; put_receipt "$SBT3" SOLO "$(printf 'd%.0s' {1..64})"
+refused_update "$SBT3" "receipt of another server"
+
+# --- 10. Codex r1 regressions -----------------------------------------------------------------------------------
+# H5: an intensive server (Coder/Auditor stay after the update) with a SOLO receipt: refused before anything
+SBH="${TDIR}/s30"; make_server "$SBH"; put_receipt "$SBH" SOLO; printf 'INSTALL_STAGE="intensive"\n' > "${SBH}/lib/guard.conf"
+refused_update "$SBH" "H5 intensive profile kept by the update, SOLO receipt"
+o=$(run "$SBH" 'update_prepare' || true)
+check "receipt: H5: names the tariff as the reason" grep -q 'тариф в квитанции ниже нужного' <<<"$o"
+SBH2="${TDIR}/s31"; make_server "$SBH2"; put_receipt "$SBH2" TEAM; printf 'INSTALL_STAGE="intensive"\n' > "${SBH2}/lib/guard.conf"
+rc=0; run "$SBH2" 'update_prepare' >/dev/null || rc=$?
+check "receipt: H5 intensive profile with a TEAM receipt: update starts" test "$rc" = 0
+# M4: the receipt of another key of this server (an old TEAM one) is not this installation's
+SBK="${TDIR}/s32"; make_server "$SBK"; put_receipt "$SBK" TEAM
+python3 "${REPO}/lib/azv-receipt.py" keysha AZV-0THR-0000-0000-0009 > "${SBK}/license/key.sha256"
+refused_update "$SBK" "M4 receipt of another key"
+# M2: a mode switch (or activation) holds the shared state lock: --update and --update-rollback refuse
+SBL="${TDIR}/s33"; make_server "$SBL"; put_receipt "$SBL" SOLO; : > "${SBL}/systemctl.log"
+SBL2="${TDIR}/s34"; make_server "$SBL2"; put_receipt "$SBL2" SOLO
+run "$SBL2" 'update_prepare' >/dev/null; UDL2=$(cat "${SBL2}/state/last-update"); simulate_update "$SBL2"
+run "$SBL2" "UPDATE_MODE=1; UPDATE_DIR='$UDL2'; update_check; update_finish" >/dev/null || true
+lock_hold() { ( exec 9>"$1/state.lock"; flock 9; : > "$1/locked"; sleep 5 ) & LP=$!
+              for _ in $(seq 50); do [[ -e "$1/locked" ]] && break; sleep 0.1; done; }
+lock_hold "$SBL"
+rc=0; o=$(run "$SBL" 'update_prepare') || rc=$?
+kill "$LP" 2>/dev/null || true; wait "$LP" 2>/dev/null || true
+lock_hold "$SBL2"; T0=$(sha256sum < "${SBL2}/home/.claude-lab/jarvis/.claude/core/rules.md")
+rc2=0; o2=$(run "$SBL2" "update_rollback '$UDL2'") || rc2=$?
+kill "$LP" 2>/dev/null || true; wait "$LP" 2>/dev/null || true
+check "M2 state lock held by a mode switch: --update refused" test "$rc" != 0
+check "M2 state lock held: says another change is running" grep -q 'Сейчас идёт другое изменение' <<<"$o"
+check "M2 state lock held: no copy made, nothing stopped" \
+    bash -c "[[ -z \"\$(ls -A '${SBL}/backups')\" ]] && ! grep -q stop '${SBL}/systemctl.log'"
+check "M2 state lock held: --update-rollback refused too" bash -c "[[ $rc2 != 0 ]] && grep -q 'Сейчас идёт другое изменение' <<<'$o2'"
+# review: a server switched to the GPT engine is not updated (it would start channel-jarvis next to hermes-gpt)
+SBG="${TDIR}/s35"; make_server "$SBG"; put_receipt "$SBG" SOLO; printf 'gpt\n' > "${SBG}/mode"; : > "${SBG}/systemctl.log"
+rc=0; o=$(run "$SBG" "AZV_MODE_FILE='${SBG}/mode'; update_prepare") || rc=$?
+check "mode gpt: --update refused" test "$rc" != 0
+check "mode gpt: says to switch back first" grep -q 'mode claude' <<<"$o"
+check "mode gpt: no copy made, nothing stopped" \
+    bash -c "[[ -z \"\$(ls -A '${SBG}/backups')\" ]] && ! grep -q stop '${SBG}/systemctl.log'"
+check "M2 state lock held: the rollback changed nothing" test "$(sha256sum < "${SBL2}/home/.claude-lab/jarvis/.claude/core/rules.md")" = "$T0"
+
+# --- 11. Codex r2 regressions -----------------------------------------------------------------------------------
+# H-R2-5: an intensive server whose FIRST licence write (SOLO) was cut right after its commit point: .pending and
+# the three .new files, no final files yet. The recovery brings back a SOLO receipt, and TEAM is what is needed.
+SBP="${TDIR}/s40"; make_server "$SBP"; put_receipt "$SBP" SOLO; printf 'INSTALL_STAGE="intensive"\n' > "${SBP}/lib/guard.conf"
+mv "${SBP}/license/receipt.json" "${TDIR}/s40-receipt.json"; rm -rf "${SBP}/license"; mkdir -p "${SBP}/license"
+python3 - "${SBP}/inst/lib/azv-receipt.py" "${SBP}/license" "${TDIR}/s40-receipt.json" \
+    "$(python3 "${REPO}/lib/azv-receipt.py" keysha AZV-TEST-0000-0000-0001)" <<'PY' >/dev/null 2>&1 || true
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("azv_receipt", sys.argv[1]); R = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(R)
+real, n = os.replace, [0]
+def cut(a, b):            # the journal is committed (1st replace), the run dies before the first member rename
+    n[0] += 1
+    if n[0] == 2:
+        raise SystemExit("cut")
+    real(a, b)
+R.os.replace = cut
+R.store(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+PY
+check "H-R2-5 setup: committed journal, no final licence files (the cut really happened)" \
+    bash -c "[[ -e '${SBP}/license/.pending' && -e '${SBP}/license/.receipt.json.new' && ! -e '${SBP}/license/receipt.json' && ! -e '${SBP}/license/tariff' ]]"
+refused_update "$SBP" "H-R2-5 intensive profile, first SOLO licence write cut after its commit"
+o=$(run "$SBP" 'update_prepare' || true)
+check "receipt: H-R2-5: the recovered SOLO receipt is checked against TEAM (tariff named as the reason)" \
+    grep -q 'тариф в квитанции ниже нужного' <<<"$o"
+
+# H-R2-4: --update-rollback on a server switched to the GPT engine would start channel-jarvis next to hermes-gpt
+SBQ="${TDIR}/s41"; make_server "$SBQ"; put_receipt "$SBQ" SOLO
+run "$SBQ" 'update_prepare' >/dev/null; UDQ=$(cat "${SBQ}/state/last-update"); simulate_update "$SBQ"
+run "$SBQ" "UPDATE_MODE=1; UPDATE_DIR='$UDQ'; update_check; update_finish" >/dev/null || true
+printf 'gpt\n' > "${SBQ}/mode"; : > "${SBQ}/active"; : > "${SBQ}/systemctl.log"
+TQ=$(sha256sum < "${SBQ}/home/.claude-lab/jarvis/.claude/core/rules.md")
+rc=0; o=$(run "$SBQ" "AZV_MODE_FILE='${SBQ}/mode'; update_rollback '$UDQ'") || rc=$?
+check "H-R2-4 mode gpt: --update-rollback refused" test "$rc" != 0
+check "H-R2-4 mode gpt: --update-rollback says to switch back first" grep -q 'mode claude' <<<"$o"
+check "H-R2-4 mode gpt: --update-rollback started no unit and changed no file" \
+    bash -c "! grep -q start '${SBQ}/systemctl.log' && [[ \$(sha256sum < '${SBQ}/home/.claude-lab/jarvis/.claude/core/rules.md') == '$TQ' ]]"
+
+# H-R2-1: a licence of the 49407cb format (no key.sha256): --update starts, its activation binds the key;
+# the full tariff is still checked (an intensive server with such a SOLO receipt is refused)
+SBO="${TDIR}/s42"; make_server "$SBO"; put_receipt "$SBO" SOLO; rm -f "${SBO}/license/key.sha256"
+rc=0; run "$SBO" 'update_prepare' >/dev/null || rc=$?
+check "H-R2-1 legacy licence: --update starts (rc 0, copy made)" bash -c "[[ $rc == 0 && -n \"\$(ls -A '${SBO}/backups')\" ]]"
+SBO2="${TDIR}/s43"; make_server "$SBO2"; put_receipt "$SBO2" SOLO; rm -f "${SBO2}/license/key.sha256"
+printf 'INSTALL_STAGE="intensive"\n' > "${SBO2}/lib/guard.conf"
+refused_update "$SBO2" "H-R2-1 legacy SOLO licence on an intensive server"
+SBO3="${TDIR}/s44"; make_server "$SBO3"; put_receipt "$SBO3" SOLO; rm -f "${SBO3}/license/key.sha256"
+printf 'AGENCY\n' > "${SBO3}/license/tariff"
+refused_update "$SBO3" "H-R2-1 legacy licence with an edited tariff file"
+
+# --- D24 (Codex team r5 section 5): update and rollback of a TEAM server: the second-engine units come back TOGETHER
+# with their readiness state (ready stamp, not-ready marker, TEAM-preparation state, stored status) and the mode
+# file, across versions with and without READY_TAG; a rollback never leaves an engine more ready than the update
+# found it (re-blocked until the installer checks it again). The engine shown: hermes-coder (any second engine).
+TAG='# neurootdel-ready-stamp: required'
+# team_state <sb> <tagged 0|1> <stamp 0|1> <marker 0|1> <status complete|incomplete|none> [unit text]
+team_state() {
+    local sb=$1 st="${1}/modestate"
+    mkdir -p "$st/engine-ready" "$st/engine-not-ready" "${sb}/state"
+    printf 'claude\n' > "$st/mode"
+    { [[ "$2" == 1 ]] && printf '%s\n' "$TAG"; printf '[Service]\nExecStart=/bin/hermes gateway run %s\n' "${6:-v1}"; } > "${sb}/systemd/hermes-coder.service"
+    rm -f "$st/engine-ready/hermes-coder" "$st/engine-not-ready/hermes-coder" "$st/team-preparing"
+    [[ "$3" == 1 ]] && printf 'role=coder unit=hermes-coder state=complete\n' > "$st/engine-ready/hermes-coder"
+    [[ "$4" == 1 ]] && printf 'role=coder unit=hermes-coder state=incomplete missing=x\n' > "$st/engine-not-ready/hermes-coder"
+    case "$5" in
+        none) rm -f "${sb}/state/dual-engine.status" ;;
+        *) printf 'role=coder unit=hermes-coder state=%s\n' "$5" > "${sb}/state/dual-engine.status" ;;
+    esac
+    return 0
+}
+accepts() { run "$1" '_se_switch_accepts hermes-coder "$UPDATE_SYSTEMD_DIR" && echo ACCEPT || echo REFUSE'; }
+d24_cycle() {   # <sb> <the new installer's changes...>: prepare, those changes, check+finish, rollback
+    local sb=$1; shift
+    run "$sb" 'update_prepare' >/dev/null
+    local ud; ud=$(cat "${sb}/state/last-update")
+    check "D24 [${sb##*/}] the copy holds the unit and the readiness state" \
+        bash -c "tar -tzf '${ud}/files.tgz' | grep -q 'systemd/hermes-coder.service' && tar -tzf '${ud}/files.tgz' | grep -q 'modestate/mode'"
+    "$@"
+    run "$sb" "UPDATE_MODE=1; UPDATE_DIR='$ud'; update_check; update_finish" >/dev/null || true
+    printf 'channel-jarvis\n' > "${sb}/active"
+    # root-owned writes (install -o root) as the sandbox user: owner flags dropped, the mode kept
+    D24_OUT=$(run "$sb" 'install() { local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; command install "${a[@]}"; }'"; update_rollback '$ud'")
+}
+# a: both versions tag their units (unit v1 -> v2, stamped on both sides): v1 and its stamp back, nothing re-blocked
+SBA="${TDIR}/d24a"; make_server "$SBA"; team_state "$SBA" 1 1 0 complete v1
+d24a_update() { team_state "$SBA" 1 1 0 complete v2; }
+d24_cycle "$SBA" d24a_update
+check "D24 tagged -> tagged: rollback done" grep -q 'Откат готов' <<<"$D24_OUT"
+check "D24 tagged -> tagged: unit v1 back, tagged" bash -c "grep -qxF '$TAG' '$SBA/systemd/hermes-coder.service' && grep -q 'run v1' '$SBA/systemd/hermes-coder.service'"
+check "D24 tagged -> tagged: its stamp there, no marker, no TEAM-preparation state" \
+    bash -c "test -f '$SBA/modestate/engine-ready/hermes-coder' -a ! -e '$SBA/modestate/engine-not-ready/hermes-coder' -a ! -e '$SBA/modestate/team-preparing'"
+check "D24 tagged -> tagged: the switch takes it (ready, as before the update)" test "$(accepts "$SBA")" = ACCEPT
+check "D24 tagged -> tagged: mode file still claude" grep -qx claude "$SBA/modestate/mode"
+check "D24 tagged -> tagged: the agent that ran runs again" grep -qx channel-jarvis "$SBA/active"
+# b: the old version had no READY_TAG and an incomplete running engine (untagged unit + marker); the update made it
+# complete (tag, stamp, marker gone): the old unit, its marker and no stamp come back together, the switch refuses
+SBB="${TDIR}/d24b"; make_server "$SBB"; team_state "$SBB" 0 0 1 none v1
+d24b_update() { team_state "$SBB" 1 1 0 complete v2; }
+d24_cycle "$SBB" d24b_update
+check "D24 untagged -> tagged: the untagged old unit back" bash -c "! grep -qF 'neurootdel-ready-stamp' '$SBB/systemd/hermes-coder.service' && grep -q 'run v1' '$SBB/systemd/hermes-coder.service'"
+check "D24 untagged -> tagged: its marker back, the update's stamp gone, the update's status gone" \
+    bash -c "test -f '$SBB/modestate/engine-not-ready/hermes-coder' -a ! -e '$SBB/modestate/engine-ready/hermes-coder' -a ! -e '$SBB/state/dual-engine.status'"
+check "D24 untagged -> tagged: the switch refuses it (as before the update)" test "$(accepts "$SBB")" = REFUSE
+check "D24 untagged -> tagged: mode file still claude" grep -qx claude "$SBB/modestate/mode"
+# c: the old version had no READY_TAG and a complete engine (untagged, no marker, no stamp): back exactly so
+SBC="${TDIR}/d24c"; make_server "$SBC"; team_state "$SBC" 0 0 0 none v1
+d24c_update() { team_state "$SBC" 1 1 0 complete v2; }
+d24_cycle "$SBC" d24c_update
+check "D24 untagged complete -> tagged: the untagged unit back, the stamp gone, no marker" \
+    bash -c "! grep -qF 'neurootdel-ready-stamp' '$SBC/systemd/hermes-coder.service' && test ! -e '$SBC/modestate/engine-ready/hermes-coder' -a ! -e '$SBC/modestate/engine-not-ready/hermes-coder'"
+check "D24 untagged complete -> tagged: nothing re-blocked (no TEAM-preparation state)" test ! -e "$SBC/modestate/team-preparing"
+check "D24 untagged complete -> tagged: the switch takes it (marker-only rule of the old unit, as before)" test "$(accepts "$SBC")" = ACCEPT
+# d: complete before (tagged, stamped); the update found it incomplete (lost login: marker, stamp gone, status and
+# TEAM-preparation state incomplete): the copy would bring the stamp back -> re-blocked, the switch refuses
+SBD="${TDIR}/d24d"; make_server "$SBD"; team_state "$SBD" 1 1 0 complete v1
+d24d_update() { team_state "$SBD" 1 0 1 incomplete v1; printf 'state=incomplete\nunit=hermes-coder\n' > "$SBD/modestate/team-preparing"; }
+d24_cycle "$SBD" d24d_update
+check "D24 complete -> incomplete: rollback done" grep -q 'Откат готов' <<<"$D24_OUT"
+check "D24 complete -> incomplete: re-blocked: marker there, TEAM-preparation state rollback naming hermes-coder" \
+    bash -c "test -f '$SBD/modestate/engine-not-ready/hermes-coder' && grep -qx 'state=rollback' '$SBD/modestate/team-preparing' && grep -qx 'unit=hermes-coder' '$SBD/modestate/team-preparing'"
+check "D24 complete -> incomplete: the switch refuses it after the rollback" test "$(accepts "$SBD")" = REFUSE
+check "D24 complete -> incomplete: the owner is told to re-run the installer" grep -q 'заблокировано, пока установщик не проверит' <<<"$D24_OUT"
+check "D24 complete -> incomplete: mode file still claude" grep -qx claude "$SBD/modestate/mode"
+
+# --- D32 (Codex team r6 M-R6-1): the rollback brings the stamp back and every write that would block the engine again
+# fails: no message that the switch is blocked, no "rollback done"; the rollback ends with an error that says the
+# switch is NOT blocked. When one layer still works (the stamp can be removed) the engine is blocked and that is said.
+d32_cycle() {   # <sb> <shell code run before update_rollback (the failing writes)>
+    local sb=$1 pre=$2
+    run "$sb" 'update_prepare' >/dev/null
+    local ud; ud=$(cat "${sb}/state/last-update")
+    team_state "$sb" 1 0 1 incomplete v1; printf 'state=incomplete\nunit=hermes-coder\n' > "$sb/modestate/team-preparing"
+    run "$sb" "UPDATE_MODE=1; UPDATE_DIR='$ud'; update_check; update_finish" >/dev/null || true
+    printf 'channel-jarvis\n' > "${sb}/active"
+    D32_RC=0
+    D32_OUT=$(run "$sb" 'install() { local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; command install "${a[@]}"; }'"
+$pre
+update_rollback '$ud'") || D32_RC=$?
+}
+SBE="${TDIR}/d32a"; make_server "$SBE"; team_state "$SBE" 1 1 0 complete v1
+d32_cycle "$SBE" '_engine_mark_not_ready() { return 1; }; _team_prep_set() { return 1; }; _engine_unstamp_ready() { return 1; }'
+printf '%s\n' "$D32_OUT" | sed 's/^/    D32a| /' | tail -n 6
+check "D32 every re-block write fails: the rollback ends with an error (rc != 0)" test "$D32_RC" != 0
+check "D32 every re-block write fails: no false 'blocked' message" bash -c '! grep -q "заблокировано, пока установщик не проверит" <<<"$1"' _ "$D32_OUT"
+check "D32 every re-block write fails: no 'rollback done'" bash -c '! grep -q "Откат готов" <<<"$1"' _ "$D32_OUT"
+check "D32 every re-block write fails: says the switch could NOT be blocked, names hermes-coder" \
+    bash -c 'grep -q "НЕ удалось заблокировать" <<<"$1" && grep -q "hermes-coder" <<<"$1"' _ "$D32_OUT"
+check "D32 every re-block write fails: the agent that ran runs again" grep -qx channel-jarvis "$SBE/active"
+SBF="${TDIR}/d32b"; make_server "$SBF"; team_state "$SBF" 1 1 0 complete v1
+d32_cycle "$SBF" '_engine_mark_not_ready() { return 1; }; _team_prep_set() { return 1; }'
+check "D32 marker and prep fail, the stamp goes: the switch refuses it" test "$(accepts "$SBF")" = REFUSE
+check "D32 marker and prep fail, the stamp goes: the restored stamp removed" test ! -e "$SBF/modestate/engine-ready/hermes-coder"
+check "D32 marker and prep fail, the stamp goes: rollback done, blocked (said truthfully)" \
+    bash -c '[[ "$2" == 0 ]] && grep -q "Откат готов" <<<"$1" && grep -q "заблокировано, пока установщик не проверит" <<<"$1"' _ "$D32_OUT" "$D32_RC"
+
+# --- D33 (Codex team r6 M-R6-1): the licence dir outside INSTALL_STATE_ROOT (here: $SB/license, the switch reads
+# $SB/dual-engine.status, the installer writes a copy there): that copy is in the update's backup and comes back with
+# the rest, and the installer's "would the switch take it" reads it too
+SBG="${TDIR}/d33"; make_server "$SBG"; team_state "$SBG" 1 1 0 complete v1
+cp "$SBG/state/dual-engine.status" "$SBG/dual-engine.status"
+d33_update() { team_state "$SBG" 1 0 1 incomplete v1; cp "$SBG/state/dual-engine.status" "$SBG/dual-engine.status"; }
+d24_cycle "$SBG" d33_update
+check "D33 the copy next to the licence dir is in the update's backup" bash -c "tar -tzf \"\$(cat '$SBG/state/last-update')/files.tgz\" | grep -qE '(^|/)d33/dual-engine.status\$'"
+check "D33 after the rollback both status files agree" cmp -s "$SBG/state/dual-engine.status" "$SBG/dual-engine.status"
+check "D33 after the rollback the switch's copy is the one before the update" grep -qx 'role=coder unit=hermes-coder state=complete' "$SBG/dual-engine.status"
+SBH="${TDIR}/d33b"; make_server "$SBH"; team_state "$SBH" 1 1 0 complete v1
+printf 'role=coder unit=hermes-coder state=incomplete missing=x\n' > "$SBH/dual-engine.status"
+check "D33 the switch's copy says incomplete (INSTALL_STATE_ROOT's complete): the installer sees it refused" test "$(accepts "$SBH")" = REFUSE
+# D33c (Codex team r7 M-R7-1): the reverse: INSTALL_STATE_ROOT's copy incomplete, the switch's copy complete, stamp
+# there, no marker: lib/agent-mode-switch.sh takes the engine, so the installer's check must take it too
+SBH2="${TDIR}/d33c"; make_server "$SBH2"; team_state "$SBH2" 1 1 0 incomplete v1
+printf 'role=coder unit=hermes-coder state=complete\n' > "$SBH2/dual-engine.status"
+check "D33c the switch's copy says complete (INSTALL_STATE_ROOT's incomplete): the installer sees it taken, like the switch" \
+    test "$(accepts "$SBH2")" = ACCEPT
+
+# --- D37 (Codex team r7 M-R7-1): before the update the copies disagreed (INSTALL_STATE_ROOT's incomplete, the switch's
+# complete, stamp there); the update found the engine not ready (marker, no stamp); the rollback brings the old state
+# back. The switch would take hermes-coder again, so the rollback must re-block it (or end with an explicit error),
+# and say that the copies differ.
+SBJ="${TDIR}/d37"; make_server "$SBJ"; team_state "$SBJ" 1 1 0 incomplete v1
+printf 'role=coder unit=hermes-coder state=complete\n' > "$SBJ/dual-engine.status"
+d37_update() {
+    team_state "$SBJ" 1 0 1 incomplete v1; cp "$SBJ/state/dual-engine.status" "$SBJ/dual-engine.status"
+    printf 'state=incomplete\nunit=hermes-coder\n' > "$SBJ/modestate/team-preparing"
+}
+d24_cycle "$SBJ" d37_update
+printf '%s\n' "$D24_OUT" | sed 's/^/    D37| /' | tail -n 4
+check "D37 after the rollback the copies disagree again (the case)" \
+    bash -c "grep -q 'state=incomplete' '$SBJ/state/dual-engine.status' && grep -qx 'role=coder unit=hermes-coder state=complete' '$SBJ/dual-engine.status'"
+check "D37 re-blocked: marker there, TEAM-preparation state rollback naming hermes-coder, no stamp" \
+    bash -c "test -f '$SBJ/modestate/engine-not-ready/hermes-coder' -a ! -e '$SBJ/modestate/engine-ready/hermes-coder' && grep -qx 'state=rollback' '$SBJ/modestate/team-preparing' && grep -qx 'unit=hermes-coder' '$SBJ/modestate/team-preparing'"
+check "D37 the owner is told the switch is blocked" grep -q 'заблокировано, пока установщик не проверит' <<<"$D24_OUT"
+check "D37 the copies' disagreement is named" grep -q 'dual-engine.status.*differ' <<<"$D24_OUT"
+check "D37 the switch's view after the rollback: refused" test "$(accepts "$SBJ")" = REFUSE
+# D37g: the switch takes the licence dir from guard.conf; an --update-rollback run without NEUROOTDEL_AZV_LICENSE_DIR
+# (this run's AZV_LICENSE_DIR is the default) still reads the copy next to the moved licence dir
+SBL="${TDIR}/d37g"; make_server "$SBL"; team_state "$SBL" 1 1 0 complete v1
+mkdir -p "$SBL/moved"
+printf 'AZV_LICENSE_DIR="%s/moved/license"\n' "$SBL" > "$SBL/lib/guard.conf"
+printf 'role=coder unit=hermes-coder state=incomplete missing=x\n' > "$SBL/moved/dual-engine.status"
+check "D37g guard.conf names a moved licence dir: its copy (incomplete) is the one read: refused" test "$(accepts "$SBL")" = REFUSE
+check "D37g the switch's file is the one next to guard.conf's licence dir" \
+    test "$(run "$SBL" '_de_status_switch_file')" = "$SBL/moved/dual-engine.status"
+
+# --- D35u (Codex team r7 H-R7-1, review): team_prep_finish now runs AFTER update_check (the services must be on
+# first). A TEAM-preparation state left by an earlier run (hooks failed), removed by a successful --update, must come
+# back with --update-rollback: the update records its final state again (_update_refresh_after), as main() does.
+SBK="${TDIR}/d35u"; make_server "$SBK"; team_state "$SBK" 1 1 0 complete v1
+printf 'state=incomplete\nunit=hermes-coder\n' > "$SBK/modestate/team-preparing"
+run "$SBK" 'update_prepare' >/dev/null
+udk=$(cat "${SBK}/state/last-update")
+printf 'state=preparing\nunit=hermes-coder\n' > "$SBK/modestate/team-preparing"   # team_prep_begin of the update
+run "$SBK" "UPDATE_MODE=1; UPDATE_DIR='$udk'; update_check; enable_services() { :; }; enable_services; rm -f '$SBK/modestate/team-preparing'; _update_refresh_after '$SBK/modestate/team-preparing'; update_finish" >/dev/null || true
+check "D35u the update removed the TEAM-preparation state" test ! -e "$SBK/modestate/team-preparing"
+check "D35u the update's after record says it is gone" bash -c "grep -qF '$SBK/modestate/team-preparing' '$udk/changes.json'"
+printf 'channel-jarvis\n' > "${SBK}/active"
+D35U_OUT=$(run "$SBK" 'install() { local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; command install "${a[@]}"; }'"; update_rollback '$udk'")
+printf '%s\n' "$D35U_OUT" | sed 's/^/    D35u| /' | tail -n 3
+check "D35u the rollback puts back the TEAM-preparation state from before the update" \
+    grep -qx 'state=incomplete' "$SBK/modestate/team-preparing"
+check "D35u the switch's view after the rollback: refused (as before the update)" test "$(accepts "$SBK")" = REFUSE
+
+# --- D26u (Codex team r6 review of H-R6-1): an --update that stopped right after team_prep_begin (state=preparing,
+# no engine checked yet) is rolled back to a usable switch: the engines' own layers decide, nothing is re-blocked.
+# One that stopped after it found an engine incomplete (marker there) is still re-blocked (D24d above).
+SBI="${TDIR}/d26u"; make_server "$SBI"; team_state "$SBI" 1 1 0 complete v1
+d26u_update() { printf 'state=preparing\nunit=hermes-coder\n' > "$SBI/modestate/team-preparing"; }
+d24_cycle "$SBI" d26u_update
+check "D26u interrupted update: rollback done, nothing re-blocked" \
+    bash -c 'grep -q "Откат готов" <<<"$1" && ! grep -q "заблокировано, пока установщик" <<<"$1"' _ "$D24_OUT"
+check "D26u interrupted update: no TEAM-preparation state, stamp there, no marker" \
+    bash -c "test ! -e '$SBI/modestate/team-preparing' -a -f '$SBI/modestate/engine-ready/hermes-coder' -a ! -e '$SBI/modestate/engine-not-ready/hermes-coder'"
+check "D26u interrupted update: the switch takes it (as before the update)" test "$(accepts "$SBI")" = ACCEPT
+
+# --- 5c. a line only an EARLIER release wrote (D1, #2068 item 68) ------------------------------------
+# The previous release is not on the server: its lines travel in lib/update-previous-lines.txt. Without
+# it an untouched old install ends the update with «задело файлы владельца»; a real owner edit stays caught.
+prev_case() {   # prev_case <sandbox> <with corpus 0|1> -> UDIR in PREV_UDIR, out in PREV_OUT
+    local sb=$1 with=$2 ws="${1}/home/.claude-lab/jarvis/.claude"
+    make_server "$sb"
+    printf -- '- Строка прошлого релиза установщика, которой нет в нынешнем.\n' >> "${ws}/core/rules.md"
+    [[ "$with" == 1 ]] && printf -- '- Строка прошлого релиза установщика, которой нет в нынешнем.\n' > "${sb}/inst/lib/update-previous-lines.txt"
+    run "$sb" 'update_prepare' >/dev/null; PREV_UDIR=$(cat "${sb}/state/last-update")
+    simulate_update "$sb"
+    sed -i '/Строка прошлого релиза/d' "${ws}/core/rules.md"
+}
+prev_case "${TDIR}/s5c1" 0
+PREV_OUT=$(run "${TDIR}/s5c1" "UPDATE_MODE=1; UPDATE_DIR='$PREV_UDIR'; update_check; update_finish" || true)
+check "D1 control: a removed old-release line without the corpus = OWNER_TEXT" grep -q 'OWNER_TEXT .*core/rules.md' "${PREV_UDIR}/report.txt"
+prev_case "${TDIR}/s5c2" 1
+PREV_OUT=$(run "${TDIR}/s5c2" "UPDATE_MODE=1; UPDATE_DIR='$PREV_UDIR'; update_check; update_finish" || true)
+check "D1: old-release line in lib/update-previous-lines.txt: problems=0" grep -q 'problems=0' <<<"$PREV_OUT"
+check "D1: and no 'задело файлы владельца'" bash -c '! grep -q "задело файлы владельца" <<<"$1"' _ "$PREV_OUT"
+prev_case "${TDIR}/s5c3" 1
+ws5c3="${TDIR}/s5c3/home/.claude-lab/jarvis/.claude"
+sed -i '/Владелец: отвечай коротко/d' "${ws5c3}/core/rules.md"
+PREV_OUT=$(run "${TDIR}/s5c3" "UPDATE_MODE=1; UPDATE_DIR='$PREV_UDIR'; update_check; update_finish" || true)
+check "D1: a real owner line removed in the same update is still OWNER_TEXT" grep -q 'OWNER_TEXT .*core/rules.md' "${PREV_UDIR}/report.txt"
+check "D1: only the owner line is reported (the old-release line is not)" test "$(grep -c '^PROBLEM OWNER_TEXT' "${PREV_UDIR}/report.txt")" = 1
+
+# generator: only lines the old release had and the current one lacks
+mkdir -p "${TDIR}/gen/old/templates" "${TDIR}/gen/new/templates" "${TDIR}/gen/old/tests"
+printf 'общая строка установщика\nстарая строка релиза\n' > "${TDIR}/gen/old/templates/a.md"
+printf 'общая строка установщика\nновая строка релиза\n' > "${TDIR}/gen/new/templates/a.md"
+printf 'строка только из тестов старого\n' > "${TDIR}/gen/old/tests/t.sh"
+python3 "${REPO}/scripts/gen-previous-lines.py" "${TDIR}/gen/old" "${TDIR}/gen/new" "${TDIR}/gen/out.txt" 2>/dev/null
+check "generator: the old-release-only line is written" grep -qx 'старая строка релиза' "${TDIR}/gen/out.txt"
+check "generator: a line the current release has is not" bash -c "! grep -qx 'общая строка установщика' '${TDIR}/gen/out.txt'"
+mkdir -p "${TDIR}/gen/new/lib"; printf 'старая строка релиза\n' > "${TDIR}/gen/new/lib/update-previous-lines.txt"
+python3 "${REPO}/scripts/gen-previous-lines.py" "${TDIR}/gen/old" "${TDIR}/gen/new" "${TDIR}/gen/out2.txt" 2>/dev/null
+check "generator: its own earlier output in the current tree does not hide a line (rerun gives the same)" grep -qx 'старая строка релиза' "${TDIR}/gen/out2.txt"
+check "generator: tests/ of the old tree are not read" bash -c "! grep -q 'только из тестов' '${TDIR}/gen/out.txt'"
+check "shipped corpus lib/update-previous-lines.txt is there and non-empty" test -s "${REPO}/lib/update-previous-lines.txt"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

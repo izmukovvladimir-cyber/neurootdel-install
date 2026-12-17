@@ -41,6 +41,7 @@ import os
 import re
 import select
 import signal
+import stat
 import sys
 import time
 
@@ -67,7 +68,57 @@ def secrets_from_env(env: dict[str, str]) -> list[bytes]:
     secret = value.partition(":")[2]
     if len(secret) >= _MIN_SECRET_PART:
         out.add(secret.encode())
+    oauth = env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()  # the Claude login token is masked like the bot token
+    if oauth:
+        out.add(oauth.encode())
     return sorted(out, key=len, reverse=True)
+
+
+def claude_token_from_file(path: str, uid: int) -> str | None:
+    """The CLAUDE_CODE_OAUTH_TOKEN of the role's closed env file, or None (#2068).
+
+    Same rules as channel-start.sh and the installer: the dir is a real dir of this uid or root and not group- or
+    world-writable; the file is opened without following a symlink, is a regular file of this uid with mode 600 or
+    stricter; the LAST assignment wins and must be non-blank (one pair of quotes is removed). Never printed.
+    """
+    try:
+        ds = os.lstat(os.path.dirname(path))
+        if not stat.S_ISDIR(ds.st_mode) or ds.st_uid not in (uid, 0) or ds.st_mode & 0o022:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o177 or st.st_size > (1 << 16):
+            return None
+        data = fh.read(1 << 16)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    val = None
+    for line in text.splitlines():
+        m = re.match(r"\s*CLAUDE_CODE_OAUTH_TOKEN\s*=(.*)$", line)
+        if m:
+            val = m.group(1).strip()
+    if val and len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        val = val[1:-1]
+    if val is None or not re.fullmatch(r"\S+", val):
+        return None
+    return val
+
+
+def apply_claude_token_file(env: "os._Environ[str] | dict[str, str]") -> None:
+    """NEUROOTDEL_CLAUDE_TOKEN_FILE (named by the unit) -> CLAUDE_CODE_OAUTH_TOKEN in env; the file name is dropped."""
+    path = env.pop("NEUROOTDEL_CLAUDE_TOKEN_FILE", "").strip()
+    if not path:
+        return
+    token = claude_token_from_file(path, os.getuid())
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    else:
+        print("richard_launch: the Claude token file failed its checks; starting without it", file=sys.stderr, flush=True)
 
 
 def mask(data: bytes, secrets: list[bytes]) -> bytes:
@@ -255,6 +306,7 @@ def _pump(read_end: int, pid: int, secrets: list[bytes], out_fd: int) -> int:
 
 
 def main() -> None:
+    apply_claude_token_file(os.environ)  # before the fork: the bot inherits it, the pump masks it
     secrets = secrets_from_env(dict(os.environ))
     sys.stdout.flush()
     sys.stderr.flush()

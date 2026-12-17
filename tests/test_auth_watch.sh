@@ -98,6 +98,34 @@ check "nologin: disabled coder silent"  bash -c 'grep -q "via=jarvis" <<<"$1" &&
 rm -f "${ST}"/nologin-*
 OUT=$(ENABLED="" run)
 check "nologin: no enabled agent -> silent" test -z "$OUT"
+rm -f "${ST}"/nologin-*
+# #2068: the role's closed token file is a login for the first engines too
+mkdir -p "${H}/.secrets"
+printf 'CLAUDE_CODE_OAUTH_TOKEN=\n' >"${H}/.secrets/claude-oauth.env"
+OUT=$(run)
+check "nologin: empty role token file -> still told" grep -q 'via=jarvis .*нет входа' <<<"$OUT"
+rm -f "${ST}"/nologin-*
+printf 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-FAKEROLETOKEN\n' >"${H}/.secrets/claude-oauth.env"
+chmod 0644 "${H}/.secrets/claude-oauth.env"
+OUT=$(run)
+check "nologin: role token file 0644 -> still told" grep -q 'via=jarvis .*нет входа' <<<"$OUT"
+rm -f "${ST}"/nologin-*
+chmod 0600 "${H}/.secrets/claude-oauth.env"
+OUT=$(run)
+check "nologin: role token file -> silent" test -z "$OUT"
+chmod 0775 "${H}/.secrets"
+OUT=$(run)
+check "nologin: group-writable .secrets dir -> still told" grep -q 'via=jarvis .*нет входа' <<<"$OUT"
+rm -f "${ST}"/nologin-*; chmod 0700 "${H}/.secrets"
+mv "${H}/.secrets" "${H}/.secrets-real"; ln -s "${H}/.secrets-real" "${H}/.secrets"
+OUT=$(run)
+check "nologin: symlinked .secrets dir -> still told" grep -q 'via=jarvis .*нет входа' <<<"$OUT"
+rm -f "${H}/.secrets"; mv "${H}/.secrets-real" "${H}/.secrets"; rm -f "${ST}"/nologin-*
+check "nologin: role token value not printed" bash -c '! grep -q FAKEROLETOKEN <<<"$1"' _ "$OUT"
+rm -f "${H}/.secrets/claude-oauth.env"; ln -s /nonexistent "${H}/.secrets/claude-oauth.env"
+OUT=$(run)
+check "nologin: symlinked role token file -> still told" grep -q 'via=jarvis .*нет входа' <<<"$OUT"
+rm -rf "${H}/.secrets"; rm -f "${ST}"/nologin-*
 printf '{}' >"${H}/.claude/.credentials.json"
 OUT=$(run)
 check "nologin: shared login -> silent" test -z "$OUT"

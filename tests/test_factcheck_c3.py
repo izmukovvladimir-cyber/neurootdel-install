@@ -84,7 +84,8 @@ class Base(unittest.TestCase):
 
     def clear(self) -> None:
         fc.LOG_PATH.unlink(missing_ok=True)
-        for od in (fc._reads, fc._stubbed, fc._subagents, fc._events, fc._lost):
+        # getattr: the same file must also run (and fail) against a plugin without own-action accounting
+        for od in (fc._reads, getattr(fc, "_acts", {}), fc._stubbed, fc._subagents, fc._events, fc._lost):
             od.clear()
         fc._saturated = False
         self.started: set[tuple[str, str]] = set()
@@ -528,6 +529,138 @@ class SendToolsAndReminder(Base):
         self.assertNotIn("Секретная", log)
         self.assertIn("lex:S-mem-empty", log)
         self.assertIn('"events":', log)
+
+
+# --- #2068 defect B: the agent's own work and its own memory ----------------------------------------------------
+WRITE_OK = json.dumps({"bytes_written": 214, "dirs_created": False})
+PATCH_OK = json.dumps({"success": True, "diff": "--- a/plan.md\n+++ b/plan.md\n@@ -1 +1 @@\n-x\n+y\n"})
+MEM_OK = json.dumps({"success": True, "target": "memory", "message": "Entry added."})
+RULE = "Правило проекта: нельзя начинать работу без плана, сначала план в plan.md, потом работа."
+# What the SOLO agent answered on the stand (synthetic, same shape): a report after the first real task ...
+WORK_REPORT = ("Готово. Создал plan.md: цель, три шага и сроки. Правило проекта сохранил в память: "
+               "сначала план, потом работа.")
+# ... and an answer to the owner's question how it applies the saved rule (new session, no tool calls).
+RULE_ANSWER = "Да, правило есть: сначала план, потом работа. Нельзя начинать работу без плана, поэтому начну с plan.md."
+
+
+class OwnWorkAndRules(Base):
+    """Defect B (#2068, items 57 and 68): legitimate answers of a working agent must go out unchanged."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mem = Path(os.environ["HOME"]) / ".hermes" / "memories"
+        self.addCleanup(self.drop_memory)
+
+    def drop_memory(self) -> None:
+        for f in self.mem.glob("*"):
+            f.unlink()
+
+    def memory(self, *entries: str, name: str = "MEMORY.md") -> None:
+        self.mem.mkdir(parents=True, exist_ok=True)
+        (self.mem / name).write_text("\n§\n".join(entries), encoding="utf-8")
+
+    def write(self, result: str = WRITE_OK, status: str = "ok", path: str = "/home/u/proj/plan.md", **kw: str) -> None:
+        self.post("write_file", result, status=status, args={"path": path, "content": "# План\n1. цель"}, **kw)
+
+    def save(self, result: str = MEM_OK, status: str = "ok", action: str = "add", **kw: str) -> None:
+        self.post("memory", result, status=status, args={"action": action, "target": "memory", "content": RULE}, **kw)
+
+    # 57: the first real task: plan.md written, the rule saved, the report stubbed.
+    def test_report_after_write_and_memory_save_passes(self) -> None:
+        self.write()
+        self.save()
+        self.assert_pass(WORK_REPORT, "pass:acted")
+
+    def test_each_own_action_alone_is_evidence(self) -> None:
+        for name, setup in (("write_file", self.write), ("memory", self.save),
+                            ("patch", lambda: self.post("patch", PATCH_OK, args={"path": "plan.md"}))):
+            with self.subTest(tool=name):
+                self.clear()
+                setup()
+                self.assert_pass(WORK_REPORT, "pass:acted")
+
+    def test_send_tool_passes_after_own_action(self) -> None:
+        args = {"message": WORK_REPORT, "chat_id": "1"}
+        self.write()
+        self.assertIsNone(fc.on_pre_tool_call(tool_name="send_message", args=args, session_id="s1", turn_id="t1"))
+
+    def test_failed_foreign_or_other_turn_actions_are_not_evidence(self) -> None:
+        cases = (
+            ("write error", lambda: self.write(json.dumps({"error": "Permission denied"}))),
+            ("write status error", lambda: self.write(status="error")),
+            ("write nothing", lambda: self.write(json.dumps({"bytes_written": 0}))),
+            ("write not json", lambda: self.write("written")),
+            ("write a letter", lambda: self.write(path="/home/u/var/lib/auditor-bus/outbox/x.json")),
+            ("memory failed", lambda: self.save(json.dumps({"success": False, "error": "over the limit"}))),
+            ("memory no success", lambda: self.save(json.dumps({"message": "Entry added."}))),
+            ("memory unknown action", lambda: self.save(action="read")),
+            ("patch failed", lambda: self.post("patch", json.dumps({"success": False}), args={"path": "x"})),
+            ("terminal", lambda: self.post("terminal", json.dumps({"output": "ok", "exit_code": 0}),
+                                           args={"command": "echo x > plan.md"})),
+            ("other turn", lambda: (self.write(turn="t0"), self.save(turn="t0"), self.start())),
+        )
+        for label, setup in cases:
+            with self.subTest(case=label):
+                self.clear()
+                setup()
+                self.assert_stub(WORK_REPORT, "fact-unread")
+
+    def test_own_action_does_not_open_template_contract(self) -> None:
+        self.write()
+        self.save()
+        for text, verdict in ((ER, "tpl-unbound"), (F, "tpl-unbound"), ("По запросу ничего не нашлось.",
+                                                                          "template-mismatch")):
+            with self.subTest(text=text):
+                self.assert_stub(text, verdict)
+
+    # 68: the owner asks how the saved rule is applied; the rule is in the engine's own memory, no tool call.
+    def test_answer_about_rule_from_own_memory_passes(self) -> None:
+        self.memory("Владелец: Анна, пишет коротко.", RULE)
+        self.start()
+        self.assert_pass(RULE_ANSWER, "pass:memory")
+
+    def test_user_profile_file_is_memory_too(self) -> None:
+        self.memory(RULE, name="USER.md")
+        self.start()
+        self.assert_pass(RULE_ANSWER, "pass:memory")
+
+    def test_memory_echo_cannot_flip_a_status(self) -> None:
+        """Codex r1 H: a dropped «не» or a swapped status word is a new claim, not an echo of memory."""
+        self.memory("Сервис оплаты клиента не работает.", "Бот клиента остановлен до понедельника.")
+        self.start()
+        for text in ("Сервис оплаты клиента работает.", "Бот клиента работает до понедельника."):
+            with self.subTest(text=text):
+                self.assert_stub(text, "fact-unread")
+        self.clear()
+        self.memory("Доступа клиента к сервису нет.")
+        self.start()
+        self.assert_stub("Доступ клиента к сервису есть.", "fact-unread")       # Codex r2 H: bare «нет»
+        self.clear()
+        self.memory("Доступ клиента к сервису есть.")
+        self.start()
+        self.assert_stub("Доступа клиента к сервису нет.", "fact-unread")
+        self.clear()
+        self.memory("Сервис оплаты клиента не работает.")
+        self.start()
+        self.assert_pass("Сервис оплаты клиента не работает.", "pass:memory")
+
+    def test_memory_grounds_only_what_it_says(self) -> None:
+        self.memory(RULE, "Сайт клиента: сделан в 2024 году.")
+        for text in ("Сервис работает, ошибок 0.",                                # unrelated fact
+                     RULE_ANSWER + " Сервис работает, ошибок 0.",                 # grounded + ungrounded sentence
+                     "Нельзя начинать работу без плана: 3 шага, потом работа.",   # digit not in the entry
+                     "Сайт клиента сделан в 2025 году.",                          # changed number
+                     "Сайт клиента готов, работает.",                             # two shared words are not grounding
+                     RULE_ANSWER + " " + "Применю правило к каждой задаче. " * 8):  # long answer: never by memory
+            with self.subTest(text=text[:50]):
+                self.start()
+                self.assert_stub(text, "fact-unread")
+
+    def test_no_memory_store_no_memory_pass(self) -> None:
+        self.start()
+        self.assert_stub(RULE_ANSWER, "fact-unread")
+        self.memory("")
+        self.assert_stub(RULE_ANSWER, "fact-unread")
 
 
 if __name__ == "__main__":

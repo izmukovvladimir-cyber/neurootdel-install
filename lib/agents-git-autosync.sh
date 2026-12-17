@@ -30,7 +30,7 @@ ST="${NEUROOTDEL_AUTOSYNC_STATE:-/var/lib/${U}-autosync}"
 LOG="${NEUROOTDEL_AUTOSYNC_LOG:-/var/log/${U}-autosync.log}"
 PUT="$LIB/outbox-put.py"
 H="${AGENT_HOME:?}/.claude-lab"
-read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis} richard"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS-jarvis} richard"
 MAX_BYTES=$((2 * 1024 * 1024))
 DRY=0
 [[ "${1:-}" == "--dry-run" ]] && DRY=1

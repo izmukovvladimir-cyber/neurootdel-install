@@ -658,8 +658,9 @@ class Guard:
         except (OSError, ValueError):
             return False
 
-    def restart(self, agent: str, why: str) -> bool | None:
-        """True = up, False = restart failed, None = deferred (nothing was restarted)."""
+    def restart(self, agent: str, why: str, turn: bool = False) -> bool | None:
+        """True = up, False = restart failed, None = deferred (nothing was restarted).
+        turn=True: the restart cuts a live turn (frozen turn); the new session is told so."""
         a = AGENTS[agent]
         if self.dry:
             self.say(f"[dry] RESTART {a['unit']} (quiet) — {why}")
@@ -674,6 +675,14 @@ class Guard:
                 self.say(f"RESTART {a['unit']} skipped: quiet marker not written — {why}")
                 self.alert(f"quietfail:{agent}", f"{name_of(agent)}: перезапуск отложен, тихий маркер не записан ({QUIET_DIR}).")
                 return None
+            # What the restart cuts (a background job, a live turn) is told to the new session once
+            # (SessionStart hook interrupted-work-notice.py); written BY the agent user, never holds the restart.
+            try:
+                run(["runuser", "-u", USER, "--", "env", f"HOME={HOME}", "python3",
+                     str(LIB / "interrupted-work-notice.py"), "--record", agent, "guard",
+                     *(["--turn"] if turn else [])], 60)
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.say(f"RESTART {a['unit']}: interrupted record not written ({type(exc).__name__})")
         r = run(["systemctl", "restart", a["unit"]], 120)
         ok = r.returncode == 0
         for _ in range(18):
@@ -871,7 +880,7 @@ class Guard:
             stale = 0 if (ts[0] < prev[1] or ts[1] != prev[0]) else prev[2] + 1
             st["turn"] = [ts[1], ts[0], stale]
             if stale >= LONG_TURN_STALE_TICKS and not self.recent_restarts(agent, AUTO_RESTART_COOLDOWN):
-                ok = self.restart(agent, f"ход {ts[0] // 60} мин без прогресса токенов")
+                ok = self.restart(agent, f"ход {ts[0] // 60} мин без прогресса токенов", turn=True)
                 st.pop("turn", None)
                 self.alert(f"frozen:{agent}:{int(time.time()) // 60}",
                            f"{name}: ход завис ({ts[0] // 60} мин, токены стоят {stale} мин), перезапустил ({'поднялся' if ok else 'НЕ поднялся'}).")

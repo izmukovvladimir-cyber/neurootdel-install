@@ -93,7 +93,8 @@ check "texts: owner's settings after «да»"   grep -qF "подключени�
 check "texts: own rules after «да»"          grep -qF "свои CLAUDE.md, settings и правила (кроме новой строки в core/rules.md) только после" "$TURN"
 check "texts: rule 8 how = agent"            grep -qF "сам решаешь, как его сделать" "$TURN"
 check "texts: deadlines in hours"            grep -qF "Расход в минутах/часах -> время готовности по его часам" "$TURN"
-check "texts: greets with its own name"      grep -qF "«Привет, я Jarvis»" "$TURN"
+check "texts: greets with its own name"      grep -qF "«Привет, я <имя>»" "$TURN"
+check "texts: name from USER.md, asked first"  grep -qF "Имя в core/USER.md («**Имя агента:**»), нет: сначала спроси." "$TURN"
 check "texts: no placeholders left"          bash -c '! grep -qF "{{" "$0"' "$TURN"
 
 # --- what left the turn is kept, with a pointer --------------------------------------

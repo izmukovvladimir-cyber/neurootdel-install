@@ -71,7 +71,7 @@ if [ "$AUTO" = 1 ]; then
 fi
 mkdir -p "$STATE" "$HOLD_DIR" "$STREAK_DIR" "$QUIET_DIR"
 
-read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis}"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS-jarvis}"
 CTX_THRESHOLD=250000
 DAY_CTX_BUSY_THRESHOLD=350000
 LIVE_TURN_WINDOW=900
@@ -452,6 +452,9 @@ for agent in "${RUN_AGENTS[@]}"; do
         continue
     fi
 
+    # What this restart cuts (a STALE job is not held) is told to the new session once (SessionStart hook).
+    [ "$DRY" = 1 ] || timeout 60 python3 "$LIB/interrupted-work-notice.py" --record "$agent" daily-reset \
+        --job "$job_now" 2>>"$LOG" || true
     if send_reset "$agent"; then
         note_reset "$agent"
         if [ "$DRY" = 1 ]; then

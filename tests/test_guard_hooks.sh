@@ -146,7 +146,8 @@ check "hooks: owner hook kept"               jqtrue "$US" '[.hooks.PreToolUse[].
 check "hooks: user block-dangerous"          jqtrue "$US" '[.hooks.PreToolUse[].hooks[].command] | any(test("block-dangerous.py"))'
 check "hooks: user protect-files"            jqtrue "$US" '[.hooks.PreToolUse[] | select(.matcher == "Edit|Write|MultiEdit")] | length == 1'
 check "hooks: user compact reminder"         jqtrue "$US" '[.hooks.SessionStart[] | select(.matcher == "compact")] | length == 1'
-check "hooks: user startup reminder too"     jqtrue "$US" '[.hooks.SessionStart[] | select(.matcher == "startup")] | length == 1'
+check "hooks: user startup reminder too"     jqtrue "$US" '[.hooks.SessionStart[] | select(.matcher == "startup") | .hooks[].command | select(test("compact-open-items-reminder"))] | length == 1'
+check "hooks: user startup restart pickup"   jqtrue "$US" '[.hooks.SessionStart[] | select(.matcher == "startup") | .hooks[].command | select(test("interrupted-work-notice.py$"))] | length == 1'
 check "hooks: user auto-compact window"      jqtrue "$US" '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW == "400000"'
 for ev in UserPromptSubmit PreToolUse Stop SessionStart PreCompact; do
     check "hooks: plugin ${ev}"              jqtrue "$PS" ".hooks.${ev} | length >= 1"
