@@ -1,0 +1,176 @@
+"""The fact check: (verdict, reasons)."""
+"""True = up, False = restart failed, None = deferred (nothing was restarted)."""
+"$AZV_STAGE_DIR" "$SUDOERS_FILE" "$APT_WRAPPER_BIN" "$VERIFY_BIN" "$OFFSITE_SETUP_BIN" \
+"${UPDATE_CRONTAB_DIR}/${AGENT_USER}" "${UPDATE_SYSTEMD_DIR}/${AUDITOR_UNIT}.service.d"; do
+"после входа в Claude: sudo systemctl restart ${unit}; причина в журнале: sudo journalctl -u ${unit} -n 50" \
+"после входа в Claude: sudo systemctl restart ${unit}; причина: sudo journalctl -u ${unit} -n 50" \
+#   NEUROOTDEL_AUDITOR_MODEL      Auditor model on the ChatGPT login (default: AUDITOR_MODEL_DEFAULT)
+#   team rules file, plus the Auditor's role and memory (~/.hermes/SOUL.md, ~/.hermes/memories).
+#  2) no login at all: an agent unit is enabled, but there is no ~/.claude/.credentials.json and no
+# "ten base skills plus skill-finder and codex-check").
+# --solo without a Richard bot (decision #1902): his step is skipped, the install goes on.
+# 6 skills from template + 6 bundled with installer = 12 total (the workshop promises
+# Request grammar (one line, ASCII, <= 512 bytes, optional trailing from=<agent>):
+# core/USER.md -- operator profile
+# onboarding: интервью с владельцем
+# ~/.claude/projects/*/memory, ~/.claude/CLAUDE.md, ~/knowledge, the shared team rules file.
+## Итог
+## Карта памяти
+## Кто я и какие блоки спрашиваю
+## Ответы
+### (а) Кто владелец
+### (б) Моя роль
+### (в) Тон голоса
+### (г) Сервисы и ключи
+### (д) Отчёты
+$([[ "$RICHARD_SKIPPED" == "1" ]] || printf '      If Jarvis dies, the student messages Richard:  %s\n' "$richard_label")
+$([[ "$STAGE" == intensive ]] && echo "FOUR bots this stage (Jarvis, Richard, Coder, Auditor)" || echo "TWO bots this stage (Jarvis, Richard)"), create them in @BotFather beforehand
+$(printf '%b' "$C_YELLOW")4.$(printf '%b' "$C_NC") Group watch (status: ${GROUP_WATCH_STATUS:-off}). Jarvis does not see group messages by itself;
+$(printf '%b' "$C_YELLOW")5.$(printf '%b' "$C_NC") Student talks to Jarvis in Telegram: ${jarvis_label}
+(есть/нет, какие, где); любимые слова и обороты; запрещённые обороты (канцелярит, клише,
+* * * * * root /usr/bin/python3 ${GUARD_LIB_DIR}/agents-guard.py >/dev/null 2>>/var/log/${AGENT_USER}-guard.err
+- `from=<who asks>` at the end (jarvis|coder|richard|auditor) is optional. An agent's request to
+- `status: in-progress` — продолжай с первого незакрытого блока, не начинай заново.
+- post_tool_call: remember successful reads per (session_id, turn_id).
+- {{AGENT_NAME}}: основной агент владельца, служба `{{AGENT_UNIT}}`, рабочая папка
+- «Стоп», «потом», «хватит» = `status: paused`, одна строка «Хорошо, продолжим когда скажете».
+- Владелец сам рассказал больше, чем спрошено, — забери в нужные блоки, лишний вопрос не задавай.
+- Вход Claude (`claude auth login`), токены, пароли, деньги: делает владелец. Ты говоришь, что нужно,
+- Не задавать два вопроса в одном сообщении и не присылать анкету списком.
+- Не спрашивать пароли, токены, коды входа, данные карт. Ни в каком блоке.
+- Не трогать `CLAUDE.md`, `core/rules.md`, `core/LEARNINGS.md`: интервью пишет только файлы выше.
+- Ответ неполный или «не знаю» — принимай, иди дальше, не дави.
+- Первый проход (файл с заготовкой): метка разрешает интервью, но НЕ слепую перезапись.
+- Перезапуск основного агента: `echo jarvis > /tmp/channel-restart-request` (сторож перезапустит,
+- После каждого ответа сразу запиши его в `core/onboarding-state.md` (см. ниже). Разговор может
+- а.имя: ...
+- в.примеры: получено 3 из 3-5
+--exclude='.credentials.json' --exclude='*credential*' \
+--warning=no-file-changed \
+0. **Незаконченное интервью**: в `core/onboarding-state.md` стоит `status: in-progress`.
+1. Покажи владельцу короткое резюме: кто он, что ждёт от тебя, границы, 5-8 правил тона,
+1. Попроси прислать 3-5 своих текстов: посты, сообщения клиентам, подписи. Можно ссылками,
+2. **Нет `core/TONE_OF_VOICE.md`** (установщик его не создаёт, файл пишет только интервью).
+2. Разбери их и выведи правила: средняя длина фразы и текста; обращение к читателю; эмодзи
+3. **`core/USER.md`**: перед записью копия `core/USER.md.bak-<ГГГГММДД-ЧЧММСС>-onboarding` (время в имени: копия прошлого запуска не затирается).
+3. Покажи правила списком и спроси «так?». Правки владельца вноси.
+4. **`core/TONE_OF_VOICE.md`** (главный ассистент и Coder): правила тона списком, 2-3 короткие
+4. Спроси одним вопросом, чего в текстах от агента он НЕ терпит.
+6. `core/onboarding-state.md`: `status: done`. Одна строка владельцу: «Готово, записал. Поправить
+CHANNEL_AGENTS="$(_guard_conf_value "${agents:-jarvis}")"
+MAIN_AGENT="jarvis"
+Model: ${AUDITOR_MODEL_DEFAULT} by default; another one: sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=$(auditor_hermes_home) $(auditor_hermes_bin) model'
+TMPFILES+=("$archive")
+UPD_MANAGED="$(printf '%s\n' "$GUARD_LIB_DIR" "$AZV_STAGE_DIR" "${ws}/dashi-plugin-claude-code" \
+[[ "$from" =~ $RE_AGENT_ANY ]] || return 1
+_ensure_marked_block "${cws}/CLAUDE.md" team-rules "@~/.claude-lab/shared/team-rules.md" || fail=1
+_ensure_marked_block "${ws}/CLAUDE.md" root-requests "$root_line" || fail=1
+_tty_read ans "Этап установки: 1 = мастер-класс (Jarvis и Richard), 2 = интенсив (ещё Coder и Auditor): " \
+`## Каналы`, `## Роль агента`, `## Границы`, `## Отчёты`, `## Сервисы`.
+`{{HOME}}/.claude-lab/jarvis/.claude/`. Других агентов называй только так, как они записаны
+`~/.claude-lab/jarvis/.claude/core/USER.md` уже заполнен), не переспрашивай: покажи, что знаешь,
+blocks_done: а, б
+check "${label}: сервис ${unit} работает" \
+check "Richard: сервис ${unit} работает" \
+check "Ротация памяти по расписанию (crontab ${U})" \
+check_channel_agent jarvis Jarvis
+code=$(curl -sS --max-time 60 -o "$archive" -w '%{http_code}' \
+collect_auditor_input
+collect_coder_input
+core/USER.md, core/TONE_OF_VOICE.md и свою роль, если созвона по настройке не было.
+def check(text: str, reads: int) -> tuple[str, list[str]]:
+def restart(self, agent: str, why: str) -> bool | None:
+for a in jarvis richard coder auditor; do
+for f in .claude/CLAUDE.md knowledge .claude-lab/shared/team-rules.md .hermes/SOUL.md .hermes/memories; do
+if ! _env_has_value "${JARVIS_ENV_DIR}/channel.env" TELEGRAM_BOT_TOKEN; then
+if [[ "$AUDITOR_INSTALLED" == "1" ]]; then
+if [[ "$SOLO" == "1" ]] && is_noninteractive; then
+if [[ "$STAGE" == intensive || "$auditor_here" == 1 ]]; then
+if [[ "$STAGE" == intensive || "$coder_here" == 1 ]]; then
+if [[ -f "${AGENT_HOME}/.claude/.credentials.json" ]]; then
+if [[ -n "$RICHARD_BOT_TOKEN" ]]; then
+if not session_id or not turn_id or not is_read_tool(name, a):
+if systemctl start claude-richard.service 2>/dev/null; then
+including both the chat agent (Jarvis) and the server-doctor agent (Richard).
+install_team_refs || die "Team references are not all in place; fix the warnings above and re-run the installer."
+jarvis) echo Jarvis ;; richard) echo Richard ;; coder) echo Coder ;; auditor) echo Auditor ;;
+local agents labels mode chat wrules wclaude wturn fself fbots furl fenv fstyle stage cgroups offsite
+local dir="${1:-}" u line base f
+local helper="${INSTALLER_ROOT}/lib/azv-update.py" u n
+local key="" mhash body code archive msg
+local s="${STAGE_ARG:-$(env_value STAGE)}" ans=""
+local user_tmp
+log "Install stage: ${STAGE} ($([[ "$STAGE" == intensive ]] && echo "Jarvis, Richard, Coder, Auditor" || echo "Jarvis, Richard"); every agent has its own bot)."
+log "Workshop stage: Coder and Auditor are not asked (intensive: sudo bash install.sh --stage intensive)."
+model="${model:-$AUDITOR_MODEL_DEFAULT}"
+ok = self.restart(agent, f"ход {ts[0] // 60} мин без прогресса токенов")
+printf '%s\n' "$JARVIS_UNIT" "$CODER_UNIT" claude-richard "$AUDITOR_UNIT" "$AUDITOR_BRIDGE_UNIT" cron
+printf '\n\n%bJarvis: бот пока не подключён, служба %s не включена.%b Создай бота у @BotFather (/newbot),\n' \
+prompt_or_env TG_USER_ID        NEUROOTDEL_TG_USER_ID \
+read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis} richard"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis}"
+read -r -a agents <<< "${CHANNEL_AGENTS:-jarvis}"
+readonly AUDITOR_MODEL_DEFAULT="gpt-6.1-sol"
+readonly SKILLS_FROM_INSTALLER=(onboarding self-compiler quick-reminders present skill-finder codex-check)
+return ("fact-unread" if why and reads <= 0 else ("pass:read" if why else "pass:no-fact")), why
+setup_agent_hooks || die "Hooks are not all on; fix the warnings above and re-run the installer."
+snap = {"ids": ids, "reads": _reads.get(key, 0) if ids else 0, "rec": dict(rec) if rec else None,
+sudo bash /root/neurootdel-install.sh --stage intensive   # интенсив: ещё Coder и Auditor
+sudo bash /root/neurootdel-install.sh --stage workshop    # мастер-класс: Jarvis и Richard
+unit_active "$unit"
+verdict, why = check(text, reads)  # 4: the fact check, unchanged
+warn "No --stage given: workshop stage (Jarvis + Richard). Coder and Auditor: sudo bash install.sh --stage intensive"
+| AUTO | автопамять Claude: индекс `MEMORY.md` и `index-<тема>.md` | индекс да, заметки Read |
+| COLD | `core/MEMORY.md`, `core/LEARNINGS.md`, `core/archive/` | нет, Read |
+| Coder, техспец | `~/.claude-lab/coder/` | а, б, в (коротко: один вопрос), г, д |
+| HOT | `core/hot/handoff.md`: только открытое, потолок 15 КБ | да |
+| HOT-full | `core/hot/recent.md` (журнал) | нет, Read |
+| IDENTITY | этот `CLAUDE.md`, `core/USER.md`, `core/rules.md` | да |
+| WARM | `core/warm/decisions.md`: 2-4 строки на решение, окно 7 дней, потолок 15 КБ | да |
+| Агент | Каталог | Блоки |
+| Главный ассистент (тексты, контент, день владельца) | `~/.claude-lab/jarvis/` | а, б, в (полностью), г, д |
+| Доктор сервера, Аудитор | домашний каталог, `~/.hermes` | а, б, д |
+| Слой | Файл | В контексте |
+|| -n "$(env_value CODER_BOT_TOKEN)" || -n "$(env_value AUDITOR_BOT_TOKEN)" ]]; then
+«You are <имя>», «**Имя:**»). Например: «Привет, я <имя>, твой личный агент». Владелец мог дать
+«onboard me», «перенастрой профиль».
+«Чтобы работать под вас, мне нужно минут десять на знакомство: спрошу по одному вопросу. Начнём
+Для Coder один вопрос: «Как мне вам писать: коротко по делу или с пояснениями?».
+Доктор и Аудитор блок пропускают.
+Если владелец уже ответил на что-то в другом агенте и это лежит в общем доступе (например,
+Запускай сам на первом сообщении владельца, когда core/USER.md ещё с заготовкой установщика
+Знакомство нового агента с владельцем: агент сам проводит короткое интервью и собирает
+Знакомство одно. Начинаешь словами «Привет, я {{AGENT_NAME}}» и шагами души («Как начинать работу»),
+Имя и как обращаться (на «ты»/«вы», по имени, по имени-отчеству); часовой пояс и город; язык
+Как владелец хочет получать отчёты: длина (одна строка / подробно), когда (сразу / раз в день /
+Новый агент знает о владельце только имя, язык и часовой пояс из установщика. Этот скилл
+Первое сообщение знакомства начинаешь со своего имени: оно в твоём `CLAUDE.md` («Ты <имя>»,
+Пиши после каждого ответа, коротко:
+Проверяется ПЕРВЫМ и независимо от признаков ниже (интервью могло начаться по просьбе при
+Сначала ответь на то, с чем владелец пришёл. Интервью предлагаешь после ответа одной строкой:
+Только для главного ассистента полностью:
+Файл рабочий: после записи итога ставь `status: done`, ответы можно оставить (это не секреты).
+Что владелец ждёт именно от этого агента; три задачи, которые он отдаст первыми; чего агент
+агенту новое имя при установке: называешь то, что написано в файле, а не роль и не прежнее имя.
+ведёшь по навыку `onboarding`: ответы в том же ходе пишешь в core/USER.md и core/TONE_OF_VOICE.md.
+делать НЕ должен (границы: что только с его «да», куда не лезть, кому не писать).
+за 2 минуты.
+заполненном профиле или оборваться после записи файлов): продолжай с первого незакрытого шага.
+запуске), дальше `## Обращение`, `## Чем занимается`, `## Продукты`, `## Аудитория`,
+и спроси только «всё верно?».
+или нет core/TONE_OF_VOICE.md; а также по просьбе «настрой меня», «давай познакомимся»,
+интервью.
+когда его ход закончится). Прямой `systemctl restart {{AGENT_UNIT}}` только если очередь не сработала
+можно в любой момент словами "перенастрой профиль"».
+не дублируй: они живут в USER.md.
+нумерованных простыней.
+оборваться в любой момент: сброс сессии, владелец ушёл. Продолжение начинается с того места.
+ответов; чем занимается; продукты и цены (если есть); аудитория; каналы (соцсети, сайт, бот).
+по вопросу), что обязательно (цифры, ссылки, что не получилось), в какое время не беспокоить.
+по итогу записывает профиль владельца, свою роль и правила тона.
+превращает первые минуты переписки в знакомство: агент спрашивает сам, по одному вопросу, и
+сейчас или позже?». «Позже» = `paused`, «не надо» = `declined`. Срочная задача всегда важнее
+скриншотами, пересылкой.
+то, чего в его текстах нет); структура (абзацы, списки, призыв в конце).
+формат отчётов. В конце: «Записываю так?».
+цитаты-образца из его текстов, раздел «Не писать так». Если файл уже есть (в любом режиме,

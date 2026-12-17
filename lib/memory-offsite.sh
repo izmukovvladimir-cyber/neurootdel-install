@@ -16,7 +16,8 @@
 #
 # What: the same set as the local backup: each agent's .claude/{CLAUDE.md,core,memory,library},
 #   their auto-memory dirs ~/.claude/projects/*/memory, ~/.claude/CLAUDE.md, ~/knowledge, the shared
-#   team rules file, plus the Auditor's role and memory (~/.hermes/SOUL.md, ~/.hermes/memories).
+#   team rules file, plus every Hermes home (~/.hermes, ~/.hermes-<role>: memories, SOUL.md, AGENTS.md, handoff.md,
+#   decisions.md, each active SKILL.md; #2068 G5) and the text files of the owner's business profile ~/business.
 #   Text only: secrets, sessions, keys, *.bak-*, media (pdf, images, video, audio, zip) are excluded
 #   by name, files over 5 MB are skipped. Symlinks are kept as links (never followed).
 #
@@ -62,7 +63,7 @@ LOG="$STATE/offsite.log"
 KEY="$H/.ssh/offsite_ed25519"
 KH="$H/.ssh/known_hosts_offsite"
 REMOTE="${OFFSITE_REMOTE:-${OFFSITE_REPO:-}}"
-read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis} richard"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS-jarvis} richard"
 
 mkdir -p "$STATE"
 chmod 700 "$STATE"
@@ -187,8 +188,23 @@ collect_items() {
             fi
         done
     done
-    for f in .claude/CLAUDE.md knowledge .claude-lab/shared/team-rules.md .hermes/SOUL.md .hermes/memories; do
+    for f in .claude/CLAUDE.md knowledge .claude-lab/shared/team-rules.md; do
         [[ -e "$H/$f" ]] && printf '%s\n' "$f"
+    done
+    # the owner's business profile: its text files only (the owner's materials there may be .docx / .xlsx, which
+    # the binary gate would stop the whole copy on; the local backup keeps them)
+    if [[ -d "$H/business" && ! -L "$H/business" ]]; then
+        find "$H/business" \( -name '*.md' -o -name '*.txt' \) -type f -printf 'business/%P\n' 2>/dev/null | LC_ALL=C sort
+    fi
+    # the GPT (Hermes) agents. Of the skills only each active SKILL.md (text; a skill's other files may be binary and
+    # the binary gate would stop the whole copy); the skills archive is the engine's own bundle (not copied off)
+    for d in "$H"/.hermes "$H"/.hermes-*; do
+        [[ -d "$d" && ! -L "$d" ]] || continue
+        for f in memories SOUL.md AGENTS.md handoff.md decisions.md; do
+            [[ -e "$d/$f" ]] && printf '%s\n' "${d#"$H"/}/$f"
+        done
+        [[ -d "$d/skills" && ! -L "$d/skills" ]] || continue
+        find "$d/skills" -name SKILL.md -type f -printf '%P\n' 2>/dev/null | LC_ALL=C sort | sed "s#^#${d#"$H"/}/skills/#"
     done
     return 0
 }

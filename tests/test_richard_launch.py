@@ -32,14 +32,14 @@ def check(name: str, cond: bool, detail: object = "") -> None:
         FAILS.append(name)
 
 
-def launch(body: str, env_token: str = TOKEN, timeout: float = 30) -> tuple[int, str]:
+def launch(body: str, env_token: str = TOKEN, timeout: float = 30, extra: dict[str, str] | None = None) -> tuple[int, str]:
     """Run the launcher with a stand-in src.main whose run() is body; return (rc, output)."""
     with tempfile.TemporaryDirectory() as tmp:
         pkg = Path(tmp) / "src"
         pkg.mkdir()
         (pkg / "__init__.py").write_text("")
         (pkg / "main.py").write_text(body)
-        env = {**os.environ, "PYTHONPATH": tmp, "TELEGRAM_BOT_TOKEN": env_token, "OTHER_TOKEN": OTHER}
+        env = {**os.environ, "PYTHONPATH": tmp, "TELEGRAM_BOT_TOKEN": env_token, "OTHER_TOKEN": OTHER, **(extra or {})}
         p = subprocess.run([sys.executable, str(LAUNCHER)], env=env, capture_output=True, timeout=timeout)
         return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
 
@@ -155,6 +155,55 @@ emit, hold = rl.split_ready(TOKEN.encode() + b"x" * 1_000_000, False, s)
 check("split: token then an endless run, hold stays small", len(hold) <= rl._HOLD_TAIL and SECRET.encode() not in rl.mask(emit, s), len(hold))
 rc, out = launch(HEAD + "def run():\n    os.write(1, T.encode())\n    for _ in range(16):\n        os.write(1, b'x' * 65536)\n    os.write(1, b'\\nEND\\n')\n", timeout=60)
 check("stream: 1 MB unfinished line after a token goes out, masked", rc == 0 and len(out) > 1_000_000 and SECRET not in out and "END" in out, (rc, len(out)))
+
+# --- #2068: the Claude token file named by the unit (Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE=) ---------------------
+OAUTH = "sk-ant-oat01-FAKEOAUTHFIXTURE0007xyz"
+UID = os.getuid()
+with tempfile.TemporaryDirectory() as td:
+    sec = Path(td) / ".secrets"
+    sec.mkdir(mode=0o700)
+    f = sec / "claude-oauth.env"
+
+    def put(text: str, mode: int = 0o600) -> str:
+        f.unlink(missing_ok=True)
+        f.write_text(text)
+        f.chmod(mode)
+        return str(f)
+
+    check("token file: valid -> value", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"), UID) == OAUTH)
+    check("token file: mode 400 ok", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n", 0o400), UID) == OAUTH)
+    check("token file: quoted + comment + last wins",
+          rl.claude_token_from_file(put(f"# x\nCLAUDE_CODE_OAUTH_TOKEN=old\nCLAUDE_CODE_OAUTH_TOKEN=\"{OAUTH}\"\n"), UID) == OAUTH)
+    check("token file: last empty -> None", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\nCLAUDE_CODE_OAUTH_TOKEN=\n"), UID) is None)
+    check("token file: empty / blank -> None", rl.claude_token_from_file(put("CLAUDE_CODE_OAUTH_TOKEN=   \n"), UID) is None)
+    check("token file: other keys only -> None", rl.claude_token_from_file(put("ANTHROPIC_MODEL=x\n"), UID) is None)
+    check("token file: mode 644 -> None", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n", 0o644), UID) is None)
+    check("token file: mode 640 -> None", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n", 0o640), UID) is None)
+    check("token file: mode 700 -> None", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n", 0o700), UID) is None)
+    check("token file: foreign owner -> None", rl.claude_token_from_file(put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n"), UID + 1) is None)
+    check("token file: missing -> None", rl.claude_token_from_file(str(sec / "nope.env"), UID) is None)
+    put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n")
+    link = sec / "link.env"
+    link.symlink_to(f)
+    check("token file: symlink -> None", rl.claude_token_from_file(str(link), UID) is None)
+    sec.chmod(0o770)
+    check("token file: group-writable dir -> None", rl.claude_token_from_file(str(f), UID) is None)
+    sec.chmod(0o700)
+
+    # the whole launcher: the bot gets the token, never the file name; the journal gets neither
+    body = HEAD + ("def run():\n    print('has=' + str(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN') == " + repr(OAUTH) + "))\n"
+                   "    print('file=' + str(os.environ.get('NEUROOTDEL_CLAUDE_TOKEN_FILE')))\n"
+                   "    print('leak ' + os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', ''))\n")
+    put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n")
+    rc, out = launch(body, extra={"NEUROOTDEL_CLAUDE_TOKEN_FILE": str(f)})
+    check("launch: bot gets CLAUDE_CODE_OAUTH_TOKEN from the file", rc == 0 and "has=True" in out, (rc, out))
+    check("launch: the file name is not passed on", "file=None" in out, out)
+    check("launch: the token value is masked in the journal stream", "FAKEOAUTHFIXTURE" not in out, out)
+    put(f"CLAUDE_CODE_OAUTH_TOKEN={OAUTH}\n", 0o644)
+    rc, out = launch(body, extra={"NEUROOTDEL_CLAUDE_TOKEN_FILE": str(f)})
+    check("launch: unsafe file -> no token, one line, bot still starts", rc == 0 and "has=False" in out and "failed its checks" in out and "FAKEOAUTHFIXTURE" not in out, (rc, out))
+    rc, out = launch(body)
+    check("launch: no file named -> no token (as before)", rc == 0 and "has=False" in out and "failed its checks" not in out, (rc, out))
 
 print(f"FAILS: {len(FAILS)}")
 sys.exit(1 if FAILS else 0)

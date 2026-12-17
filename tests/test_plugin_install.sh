@@ -382,6 +382,8 @@ systemctl() {
             [[ "$*" == *"--now"* ]] && active=1
             return 0 ;;
         restart) active=1 ;;
+        # the other engine of the main agent (hermes-gpt, Codex team r3 H1 check): not on this server
+        show) [[ "$unit" == hermes-* ]] && printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; return 0 ;;
         *) return 0 ;;
     esac
 }
@@ -773,6 +775,45 @@ check "allowlist: removal never excused"       test ! -s "$APT_LOG"
 check "allowlist: removal named"               grep -q 'remove:python3-wheel' <<<"$OUT"
 R5=$( (apt_install_missing failpkg >/dev/null 2>&1; printf 'rc=%s' "$?") )
 check "apt: real install failure is fatal"     test "$R5" != "rc=0"
+unset -f apt_get dpkg-query
+
+# --- #2068 D1: clean Ubuntu 24.04, python3-venv pulls a newer python3.12 -> Step 1 installs it itself ------------
+# (the live install stopped with "required package(s) missing: python3-venv ... sudo apt-get install python3-venv")
+INSTALLED=" ca-certificates curl git jq rsync sudo tmux unzip cron python3 python3.12 libpython3.12-stdlib gnupg lsb-release software-properties-common wget openssh-client build-essential systemd logrotate "
+dpkg-query() {
+    local pkg=${*: -1}
+    if [[ "$INSTALLED" == *" ${pkg} "* ]]; then printf 'install ok installed'; else return 1; fi
+}
+apt_get() {
+    if [[ " $* " == *" -s "* ]]; then
+        local a
+        for a in "$@"; do
+            case $a in
+                python3-venv) printf 'Inst python3.12 [3.12.3-1ubuntu0.1] (3.12.3-1ubuntu0.8 Ubuntu:24.04/noble-updates [amd64])\nInst libpython3.12-stdlib [3.12.3-1ubuntu0.1] (3.12.3-1ubuntu0.8 Ubuntu:24.04/noble-updates [amd64])\nInst python3.12-venv (3.12.3-1ubuntu0.8 Ubuntu:24.04/noble-updates [amd64])\nInst python3-venv (3.12.3-0ubuntu2 Ubuntu:24.04 [amd64])\n' ;;
+                python3-dev) printf 'Inst libc6 [1] (2 Ubuntu [amd64])\nInst python3-dev (1 Ubuntu [amd64])\n' ;;
+                rmvenv) printf 'Remv python3-wheel [1]\nInst rmvenv (1 Ubuntu [all])\n' ;;
+                -*|install) ;;
+                *) printf 'Inst %s (1.0 Ubuntu:24.04 [amd64])\n' "$a" ;;
+            esac
+        done
+        return 0
+    fi
+    printf '%s\n' "$*" >>"$APT_LOG"
+    if [[ "$1" == install ]]; then local p; for p in "${@:2}"; do [[ "$p" == -* ]] || INSTALLED="${INSTALLED}${p} "; done; fi
+}
+: >"$APT_LOG"; APT_SKIPPED=()
+OUT=$( ( step() { :; }; add-apt-repository() { :; }; update-alternatives() { :; }; install_apt_deps; require_step_packages; echo "gate rc=$?" ) 2>&1 )
+check "D1 apt list of Step 1 includes python3-venv"  bash -c 'sed -n "/^install_apt_deps() {/,/^}/p" "$1" | grep -q "apt_install_missing python3 python3-venv"' _ "${REPO}/install.sh"
+check "D1 python3-venv installed by Step 1 itself"   grep -qE '^install .*python3-venv' "$APT_LOG"
+check "R2 the forced install carries --no-remove"  grep -qE '^install .*--no-remove.* python3-venv$' "$APT_LOG"
+check "D1 the python3.12 upgrade is named"           grep -q 'python3-venv.*python3.12' <<<"$OUT"
+check "D1 the run goes on (no 'required package(s) missing')" bash -c '! grep -q "required package(s) missing" <<<"$1" && grep -q "gate rc=0" <<<"$1"' _ "$OUT"
+check "D1 an optional package that upgrades libc6 still skipped" bash -c '! grep -qE "^install .*python3-dev" "$1"' _ "$APT_LOG"
+# a required package whose install would REMOVE something is never forced
+: >"$APT_LOG"; APT_REQUIRED_PY=(rmvenv)
+OUT=$( (install_required_py_pkgs) 2>&1 )
+check "D1 a removal is never forced"                 bash -c '! grep -q "rmvenv" "$1"' _ "$APT_LOG"
+APT_REQUIRED_PY=(python3 python3-venv)
 unset -f apt_get dpkg-query
 
 # --- required packages: stop before any agent, re-run passes --------------------

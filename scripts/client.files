@@ -1,0 +1,12 @@
+# Client copy of the installer (scripts/build-client.sh): the ONLY repo paths that ship (a file or a whole dir, one
+# per line). Never here: server-copy/ (activation server code), docs/, evidence/, tests/, the build scripts.
+install.sh
+README.md
+lib
+templates
+skills
+scripts/compress-warm.sh
+scripts/memory-rotate.sh
+scripts/ov-session-sync.sh
+scripts/rotate-warm.sh
+scripts/trim-hot.sh

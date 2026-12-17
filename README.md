@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/izmukovvladimir-cyber/neurootdel-in
 (как создать ботов: [docs/lesson-create-bots.md](docs/lesson-create-bots.md)):
 
 ```bash
-sudo bash /root/neurootdel-install.sh --stage workshop    # мастер-класс: Jarvis и Richard
-sudo bash /root/neurootdel-install.sh --stage intensive   # интенсив: ещё Coder и Auditor
+sudo bash /root/neurootdel-install.sh --stage workshop    # мастер-класс: главный агент и Richard
+sudo bash /root/neurootdel-install.sh --stage intensive   # интенсив (TEAM): ещё Coder, Auditor и Руководитель
 sudo neurootdel-verify                                    # проверка этапа, в любой момент
 ```
 

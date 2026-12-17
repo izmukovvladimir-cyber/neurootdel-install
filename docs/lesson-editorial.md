@@ -7,7 +7,7 @@ Claude делает, Codex (GPT по твоей подписке ChatGPT) про
 
 ## Что уже стоит после установщика
 
-- Навык `codex-check` у Джарвиса и Кодера: `~/.claude-lab/<агент>/.claude/skills/codex-check/`.
+- Навык `codex-check` у главного агента и Кодера: `~/.claude-lab/<агент>/.claude/skills/codex-check/`.
 - Скрипт двух критиков: `/usr/local/lib/<пользователь агентов>/text-critics.sh`.
 - Настройки: `~/.claude-lab/shared/editorial.conf`.
 - Пустой стандарт текста: `~/.claude-lab/shared/checklists/text-standard.md`.
@@ -57,7 +57,7 @@ CRITICS_CONTEXT=Telegram-канал владельца онлайн-школы, 
 
 ## Шаг 5. Проверь
 
-Напиши Джарвису: «прогони сверку Codex на этом абзаце» и вставь короткий текст. В ответе должна быть
+Напиши главному агенту: «прогони сверку Codex на этом абзаце» и вставь короткий текст. В ответе должна быть
 строка `Сверка Codex: APPROVE` или `REQUEST_CHANGES` с замечаниями. Для поста в канал:
 «прогони двух критиков по черновику».
 

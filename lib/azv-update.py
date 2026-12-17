@@ -22,6 +22,11 @@ without the installer repo. Subcommands (all paths absolute):
       owner's text the update removed outside the installer's own marker blocks (a removed line
       is the installer's own only when it is in the installer sources, a {{PLACEHOLDER}} line
       with enough fixed text matches it, or it was in the previous payload).
+  refresh <backup dir> <file>...
+      the installer changed these files itself AFTER the check (the TEAM-preparation state, removed
+      only once the services are on): their current state goes into manifest-after.json and
+      changes.json, so a rollback treats it as the update's own (and puts back the copy from
+      before). A directory is refused; no after record = nothing to do (rc 0). Prints refreshed=N.
   rollback <backup dir>
       puts back every file the update changed or removed (from files.tgz) and deletes every
       file it added, both only while the file is still as the update left it
@@ -442,6 +447,47 @@ def _make_parents(path: str, tar: tarfile.TarFile, before: dict) -> None:
             os.chown(d, uid, gid)
 
 
+def _write_private(path: Path, text: str) -> None:
+    """text into path in one step (a temp file next to it, owner-only, renamed over it)."""
+    fds: list[int] = []
+    tmp = _fresh_name(str(path.parent), lambda t: fds.append(
+        os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)))
+    try:
+        with os.fdopen(fds[0], "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def cmd_refresh(bdir_s: str, paths: list[str]) -> int:
+    bdir = Path(bdir_s)
+    ch_path, after_path = bdir / "changes.json", bdir / "manifest-after.json"
+    if not (ch_path.exists() and after_path.exists()):
+        print("refreshed=0 (no after record)")
+        return 0
+    for p in paths:
+        if not os.path.isabs(p) or (os.path.isdir(p) and not os.path.islink(p)):
+            print(f"refresh: not a file path: {p}", file=sys.stderr)
+            return 2
+    before = json.loads((bdir / "manifest-before.json").read_text(encoding="utf-8"))
+    after = json.loads(after_path.read_text(encoding="utf-8"))
+    for p in paths:
+        after.pop(p, None)
+        entry = take_manifest([p]).get(p)
+        if entry is not None:
+            after[p] = entry
+    d = diff_manifests(before, after)
+    _write_private(after_path, json.dumps(after, ensure_ascii=False, indent=0))
+    _write_private(ch_path, json.dumps(d, ensure_ascii=False, indent=0))
+    print(f"refreshed={len(paths)}")
+    return 0
+
+
 def cmd_rollback(bdir_s: str) -> int:
     bdir = Path(bdir_s)
     before = json.loads((bdir / "manifest-before.json").read_text(encoding="utf-8"))
@@ -541,6 +587,8 @@ def main(argv: list[str]) -> int:
         return cmd_verify(argv[2], argv[3])
     if len(argv) == 3 and argv[1] == "check":
         return cmd_check(argv[2])
+    if len(argv) >= 4 and argv[1] == "refresh":
+        return cmd_refresh(argv[2], argv[3:])
     if len(argv) == 3 and argv[1] == "rollback":
         return cmd_rollback(argv[2])
     print(__doc__, file=sys.stderr)

@@ -8,7 +8,8 @@
 # A request never carries a command, a path or a unit name: agent names map to units
 # through a fixed table.
 #
-# Request grammar (one line, ASCII, <= 512 bytes, optional trailing from=<agent>):
+# Request grammar (one line, ASCII, <= 512 bytes, optional trailing from=<agent>; <agent> is one of the restart
+# names below or lead, the Руководитель of a TEAM install, who asks `mode` from its chat but has no restart here):
 #   restart      <jarvis|coder|richard|auditor>
 #   allow-user   <jarvis|coder> <user_id>      DM for a person (USER + CHAT ids), restart queued
 #   allow-chat   <jarvis|coder> <chat_id>      a group into TELEGRAM_ALLOWED_CHAT_IDS, restart queued
@@ -18,6 +19,10 @@
 #   model-revert <jarvis|coder>                the model before the last `model`
 #   cron-restore                               missing /etc/cron.d/<user>-* and the agent crontab
 #                                              from the newest backup of cron-manifest-watchdog.sh
+#   mode         <gpt|claude|status>           the engine of the WHOLE team: main agent, Coder, Richard, Auditor, Lead,
+#                                              every enabled role together (agent-mode-switch.sh: tariff receipt,
+#                                              backup, the workspace never touched by root, every switched role
+#                                              rolled back on failure); status = engine + model per role
 #
 # Restarts of jarvis/coder/richard go into the restart queue of agents-guard.py
 # (/tmp/channel-restart-request): it waits for the end of the agent's turn and restarts
@@ -86,6 +91,8 @@ readonly PROTECTED_IDS="${OWNER_TG_ID:-}"
 
 declare -A UNIT=([jarvis]=channel-jarvis [coder]=channel-coder [richard]=claude-richard [auditor]=hermes-auditor)
 readonly RE_AGENT_ANY='^(jarvis|coder|richard|auditor)$'
+# from=<agent>: who asks (a label of the result, never a unit); the lead (TEAM) may ask too
+readonly RE_FROM='^(jarvis|coder|richard|auditor|lead)$'
 readonly RE_AGENT_CH='^(jarvis|coder)$'
 readonly RE_UID='^[0-9]{5,15}$'
 readonly RE_CHAT='^-?[0-9]{5,20}$'
@@ -129,7 +136,7 @@ validate_line() {
     (( n >= 1 )) || return 1
     if [[ "${t[n-1]}" =~ ^from=(.*)$ ]]; then
         from="${BASH_REMATCH[1]}"
-        [[ "$from" =~ $RE_AGENT_ANY ]] || return 1
+        [[ "$from" =~ $RE_FROM ]] || return 1
         unset 't[n-1]'; n=$((n - 1))
     fi
     kind="${t[0]}"
@@ -140,6 +147,7 @@ validate_line() {
         permissions|model-revert)     (( n == 2 )) && [[ "${t[1]}" =~ $RE_AGENT_CH ]] || return 1 ;;
         model)                        (( n == 3 )) && [[ "${t[1]}" =~ $RE_AGENT_CH ]] && [[ "${t[2]}" =~ $RE_MODEL ]] || return 1 ;;
         cron-restore)                 (( n == 1 )) || return 1 ;;
+        mode)                         (( n == 2 )) && [[ "${t[1]}" =~ ^(gpt|claude|status)$ ]] || return 1 ;;
         *) return 1 ;;
     esac
     local out="${t[*]:0:n}"
@@ -517,6 +525,24 @@ act_cron_restore() {
 
 # ---------- queue processing ----------
 
+# act_mode <gpt|claude|status> -- the engine switch of the whole team, all of it in agent-mode-switch.sh (#2068).
+# The switch's last line is its result (it names the backup dir): always passed in full (Codex r1 M6); only
+# the diagnostics before it are cut, and they come after the result so they can never push it out.
+act_mode() {
+    local out rc=0 last diag
+    out="$(bash "$LIB/agent-mode-switch.sh" "$1" 2>&1)" || rc=$?
+    if [[ "$1" == status && "$rc" == 0 ]]; then
+        # read-only: one line per role, all of them go back to the chat (joined into the one result line)
+        printf '%s' "$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | paste -sd'|' - | sed 's/|/ | /g' | cut -c1-1800)"
+        return 0
+    fi
+    last="$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+    diag="$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | sed '$d' | tr '\n' ' ' | cut -c1-300)"
+    diag="${diag% }"
+    printf '%s' "${last:0:1000}${diag:+ | diag: ${diag}}"
+    return "$rc"
+}
+
 ITEM_NAME=""; ITEM_AGE=0
 
 process_item() {  # $1 item path
@@ -539,6 +565,7 @@ process_item() {  # $1 item path
         model)        msg="$(act_model "${t[1]}" "${t[2]}")" || rc=$? ;;
         model-revert) msg="$(act_model_revert "${t[1]}")" || rc=$? ;;
         cron-restore) msg="$(act_cron_restore)" || rc=$? ;;
+        mode)         msg="$(act_mode "${t[1]}")" || rc=$? ;;
     esac
     case "$rc" in
         0)  finish "$item" "$ITEM_NAME" DONE "$line: $msg" ;;
@@ -564,6 +591,8 @@ process_queue() {
             if [[ "$line" =~ ^restart\ ([a-z]+)( from=([a-z]+))?$ ]]; then
                 rank=1; [[ "${BASH_REMATCH[3]}" == "${BASH_REMATCH[1]}" ]] && rank=2
             fi
+            # a mode switch stops the agent that asked for it: last, like a restart of itself
+            if [[ "$line" == mode\ * && "$line" != mode\ status* ]]; then rank=2; fi
             printf '%s\t%s\n' "$rank" "$f"
         done | sort -t$'\t' -k1,1n -s
     )

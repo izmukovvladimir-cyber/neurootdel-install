@@ -1,0 +1,6 @@
+name: continuity
+version: 1.1.0
+description: "A new session starts from the open items of handoff.md; the agent is reminded to keep it short and current; agent-run jobs are told once per state."
+author: "neurootdel-install"
+provides_hooks:
+  - pre_llm_call

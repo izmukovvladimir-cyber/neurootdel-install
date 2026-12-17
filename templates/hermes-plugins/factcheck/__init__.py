@@ -16,8 +16,18 @@ recall tools, keyed by (session_id, turn_id); the turn record is born in pre_llm
 answer). A template sentence inside a longer answer, or the empty-search / refusal lexicon, is stubbed; everything
 else goes to the unchanged fact check. Without the shared memory no event ever happens, so only the refusal passes.
 
+The agent's own work and its own memory (#2068 defect B). A successful own action in the same turn (write_file,
+patch, the engine's memory tool: add / replace / remove) is evidence too: the answer then reports what the engine just
+confirmed («pass:acted»). Each by its own success shape; a refused, failed or empty call, a write of an agent letter,
+terminal and an action of another turn do not count. It never opens a template (the template branches only look at
+reads and recall events). A short answer (< LONG_FACT_CHARS) with no read and no action passes only when every
+sentence with a fact is grounded in ONE entry of the engine's built-in memory (<HERMES_HOME>/memories/MEMORY.md,
+USER.md: what the engine put into this session's prompt): most of its words and all its numbers are in that entry
+(«pass:memory»), e.g. the owner asks how a saved project rule is applied. Accepted limit: a status the agent itself
+once wrote into its memory and now repeats word for word passes as well.
+
 Hooks:
-- post_tool_call: remember successful reads per (session_id, turn_id).
+- post_tool_call: remember successful reads and own actions per (session_id, turn_id).
 - transform_llm_output: the final answer. A violating answer is replaced by STUB, the reason goes to
   ~/.hermes/logs/factcheck.log (never the text itself, only a short hash).
 - pre_tool_call: sending tools (send_message, MCP notify-like calls) get a real block with the reason, so the agent
@@ -34,6 +44,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 import re
 import threading
 import time
@@ -84,6 +96,16 @@ LETTER_SRC_RE = re.compile(r"auditor-bus|auditor-bridge|swarm[-_]?(?:inbox|outbo
                            r"gbrain[-_]swarm|list_my_pending", re.IGNORECASE)
 
 READ_TOOLS = {"read_file", "search_files", "web_search", "web_extract"}
+# Own actions of the agent (Hermes built-in tools). Evidence of what the agent did, see read_ok for the reads.
+ACT_TOOLS = {"write_file", "patch", "memory"}
+MEMORY_ACTIONS = {"add", "replace", "remove"}
+# The engine's built-in memory: entries split by «§» (and lines); a fact sentence is grounded by ONE entry.
+MEMORY_FILES = ("MEMORY.md", "USER.md")
+MEMORY_MAX_BYTES = 256 * 1024
+MEM_MIN_SHARED = 3          # a fact sentence echoing memory shares at least this many word stems with the entry
+_SENT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+_STEM_WORD_RE = re.compile(r"[^\W\d_]{4,}")
+_NUM_RE = re.compile(r"\d+")
 # The shared memory is a source, exactly two tools of it. The name is the one the hook receives: Hermes registers MCP
 # tools as mcp__<server>__<tool> with the server's «-» turned into «_» (config «gbrain-recall»). The «tool_call» search
 # bridge is peeled by the engine before any hook; should a wrapper still reach the hook, only a wrapper of exactly ONE
@@ -158,6 +180,7 @@ MAX_LOST = 20000
 
 _lock = threading.Lock()
 _reads: "OrderedDict[tuple[str, str], int]" = OrderedDict()
+_acts: "OrderedDict[tuple[str, str], int]" = OrderedDict()
 _stubbed: "OrderedDict[str, bool]" = OrderedDict()
 _subagents: "OrderedDict[str, bool]" = OrderedDict()
 _events: "OrderedDict[tuple[str, str], dict[str, Any]]" = OrderedDict()
@@ -228,7 +251,8 @@ def snapshot(session_id: Any, turn_id: Any, end: bool = False) -> dict[str, Any]
     key = (str(session_id or ""), str(turn_id or ""))
     with _lock:
         rec = _events.get(key) if ids else None
-        snap = {"ids": ids, "reads": _reads.get(key, 0) if ids else 0, "rec": dict(rec) if rec else None,
+        snap = {"ids": ids, "reads": _reads.get(key, 0) if ids else 0, "acts": _acts.get(key, 0) if ids else 0,
+                "rec": dict(rec) if rec else None,
                 "lost": ids and key in _lost, "saturated": _saturated}
         if end and rec is not None:
             rec["ended"] = True
@@ -324,6 +348,102 @@ def read_ok(name: str, result: Any) -> bool:
     return False
 
 
+def is_act_tool(name: str, args: dict) -> bool:
+    if name not in ACT_TOOLS:
+        return False
+    try:
+        return not LETTER_SRC_RE.search(json.dumps(args, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return False
+
+
+def act_ok(name: str, args: dict, result: Any, status: Any) -> bool:
+    """The tool's own success shape; an error, a refusal, an empty write or an unknown memory action is not evidence.
+    A status other than "ok" (when the engine passes one) is a failed call."""
+    if status not in (None, "", "ok"):
+        return False
+    data = _parse(result)
+    if not isinstance(data, dict) or data.get("error") or data.get("success") is False:
+        return False
+    if name == "write_file":
+        n = data.get("bytes_written")
+        return data.get("success") is True or (isinstance(n, int) and not isinstance(n, bool) and n > 0)
+    if name == "patch":
+        return data.get("success") is True
+    if name == "memory":
+        return data.get("success") is True and str(args.get("action") or "") in MEMORY_ACTIONS
+    return False
+
+
+def _memory_dir() -> Path:
+    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes") / "memories"
+
+
+def _stems(text: str) -> set[str]:
+    return {w.casefold()[:5] for w in _STEM_WORD_RE.findall(text)}
+
+
+# Discourse stems an echo may add around the remembered words («да, правило есть», «поэтому начну с»). Nothing that
+# states a fact or a state: an extra content word (a swapped «остановлен» -> «работает») makes it a new claim.
+_ECHO_FILLER = frozenset({"есть", "поэто", "значи", "тоже", "конеч", "хорош", "начну", "буду", "этот", "этого",
+                          "ведь", "также", "итак", "имен"})
+_NEG_RE = re.compile(r"(?<!\w)(?:не|нет|ни|без|not|no|never)\s+([^\W\d_]+)", re.I)
+
+
+_NET_RE = re.compile(r"(?<!\w)нет(?!\w)", re.I)
+
+
+def _has_net(text: str) -> bool:
+    """A bare «нет» («доступа нет») negates without a following word, so _negs cannot see it."""
+    return bool(_NET_RE.search(text))
+
+
+def _negs(text: str) -> set[str]:
+    """Stems that stand right after a negation word. _stems drops «не», so «не работает» and «работает» would
+    otherwise look the same."""
+    return {m.group(1).casefold()[:5] for m in _NEG_RE.finditer(text)}
+
+
+def memory_entries() -> list[tuple[set[str], set[str], set[str], bool]]:
+    """(word stems, numbers) of every entry of the built-in memory; unreadable or missing files give nothing."""
+    out = []
+    for fname in MEMORY_FILES:
+        try:
+            with (_memory_dir() / fname).open("rb") as fh:
+                raw = fh.read(MEMORY_MAX_BYTES).decode("utf-8", "replace")
+        except OSError:
+            continue
+        for part in re.split(r"§|\n", raw):
+            norm = normalize(part)
+            stems = _stems(norm)
+            if len(stems) >= MEM_MIN_SHARED:
+                out.append((stems, set(_NUM_RE.findall(norm)), _negs(norm), _has_net(norm)))
+    return out
+
+
+def memory_grounded(text: str) -> bool:
+    """Every sentence with a fact echoes one memory entry: at least MEM_MIN_SHARED shared stems, every other stem a
+    discourse filler, every number in the entry, negations agreeing on the shared stems. No fact sentence -> not grounded."""
+    sentences = [s for s in _SENT_RE.split(normalize(text)) if s.strip() and has_fact(s)]
+    if not sentences:
+        return False
+    entries = memory_entries()
+    if not entries:
+        return False
+    for s in sentences:
+        stems, nums, negs = _stems(s), set(_NUM_RE.findall(s)), _negs(s)
+        # An echo, not a paraphrase: every stem of the sentence is in the entry or a discourse filler (a swapped status
+        # word such as «остановлен» -> «работает» is a new claim).
+        # negations agree on every stem the sentence shares with the entry: same negated stems on both sides
+        # and a bare «нет» on one side only («доступа нет» -> «доступ есть») flips it too
+        net = _has_net(s)
+        if not any(len(stems & es) >= MEM_MIN_SHARED and stems - es <= _ECHO_FILLER and nums <= en
+                   and negs == (eg & stems) and net == enet
+                   for es, en, eg, enet in entries):
+            return False
+    return True
+
+
 def _recall_payload(data: dict) -> Any:
     """What the recall server returned, from the Hermes MCP envelope: {"result": "<json text>"} when the server sent
     text, {"result": {"result": ...}} when it sent only structured content (an empty list comes this way)."""
@@ -384,10 +504,18 @@ def has_fact(text: str) -> list[str]:
     return why
 
 
-def check(text: str, reads: int) -> tuple[str, list[str]]:
-    """The fact check: (verdict, reasons)."""
+def check(text: str, reads: int, acts: int = 0) -> tuple[str, list[str]]:
+    """The fact check: (verdict, reasons). Evidence in order: a read, an own action, the built-in memory (short only)."""
     why = has_fact(text)
-    return ("fact-unread" if why and reads <= 0 else ("pass:read" if why else "pass:no-fact")), why
+    if not why:
+        return "pass:no-fact", why
+    if reads > 0:
+        return "pass:read", why
+    if acts > 0:
+        return "pass:acted", why
+    if "long" not in why and memory_grounded(text):
+        return "pass:memory", why
+    return "fact-unread", why
 
 
 def template_bound(tid: str, snap: dict[str, Any]) -> bool:
@@ -437,7 +565,7 @@ def decide(text: str, snap: dict[str, Any]) -> tuple[str, list[str], str | None]
     rid = lexicon_rule(norm, reads)
     if rid:  # 3: lexicon, a list and not a proof; only the rule id is reported
         return "template-mismatch", [f"lex:{rid}"], None
-    verdict, why = check(text, reads)  # 4: the fact check, unchanged
+    verdict, why = check(text, reads, snap.get("acts", 0))  # 4: the fact check
     return verdict, why, None
 
 
@@ -476,7 +604,15 @@ def on_post_tool_call(tool_name: str = "", args: Any = None, result: Any = None,
                       turn_id: str = "", status: Any = None, **_: Any) -> None:
     try:
         name, a = unwrap_bridge(str(tool_name or ""), args if isinstance(args, dict) else {})
-        if not session_id or not turn_id or not is_read_tool(name, a):
+        if not session_id or not turn_id:
+            return
+        if is_act_tool(name, a):
+            if act_ok(name, a, result, status):
+                key = (str(session_id), str(turn_id))
+                with _lock:
+                    _bump(_acts, key, _acts.get(key, 0) + 1)
+            return
+        if not is_read_tool(name, a):
             return
         ok = read_ok(name, result)
         key = (str(session_id), str(turn_id))

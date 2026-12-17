@@ -7,7 +7,8 @@
 # Checks (each sends at most one line, by the bot of the agent concerned, to OWNER_TG_ID):
 #  1) pane: a channel agent (CHANNEL_AGENTS) shows "Not logged in / Please run /login / OAuth token
 #     has expired" -> once per 6 h per agent;
-#  2) no login at all: an agent unit is enabled, but there is no ~/.claude/.credentials.json and no
+#  2) no login at all: an agent unit is enabled, but there is no ~/.claude/.credentials.json, no
+#     ~/.secrets/claude-oauth.env (regular file with CLAUDE_CODE_OAUTH_TOKEN set) and no
 #     CLAUDE_CODE_OAUTH_TOKEN in that agent's channel.env -> once a day per agent, by its own bot;
 #  3) optional long-lived setup-token: $STATE/oauth-issued holds its issue date (YYYY-MM-DD) ->
 #     from WARN_DAYS before its 1-year expiry, once a day.
@@ -32,7 +33,7 @@ NOW="${AUTH_WATCH_NOW:-$(date +%s)}"
 WARN_DAYS=14
 PANE_COOLDOWN=21600
 LOGIN_RE='⎿.*(Not logged in|Please run /login|OAuth token has expired)'
-read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis}"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS-jarvis}"
 MAIN="${MAIN_AGENT:-${AGENTS[0]:-jarvis}}"
 OWNER="${OWNER_TG_ID:-}"
 
@@ -131,6 +132,24 @@ done
 #    shared ~/.claude/.credentials.json exists or its own channel.env carries CLAUDE_CODE_OAUTH_TOKEN.
 shared_login=0
 [[ -s "${AGENT_HOME}/.claude/.credentials.json" ]] && shared_login=1
+# the role's closed token file (#2068): counts as the shared login only when it passes the same gate as the installer
+# and channel-start.sh (owner = the role, no group/other bits, regular file, no symlink in .secrets or the file); the
+# value is only tested for being non-empty, never printed
+role_tok_ok() {
+    local f=$1 d owner a fu du da
+    d=$(dirname -- "$f")
+    [[ -d "$d" && ! -L "$d" && -f "$f" && ! -L "$f" ]] || return 1
+    owner=$(stat -c %u -- "$AGENT_HOME" 2>/dev/null) || return 1
+    read -r du da < <(stat -c '%u %a' -- "$d" 2>/dev/null) || return 1
+    [[ ( "$du" == "$owner" || "$du" == 0 ) && "$da" =~ ^[0-7]+$ ]] || return 1
+    (( (8#$da & 8#022) == 0 )) || return 1
+    read -r fu a < <(stat -c '%u %a' -- "$f" 2>/dev/null) || return 1
+    [[ "$fu" == "$owner" && "$a" =~ ^[0-7]+$ ]] || return 1
+    (( (8#$a & 8#177) == 0 )) || return 1
+    [[ -n "$(env_get "$f" CLAUDE_CODE_OAUTH_TOKEN)" ]]
+}
+role_tok="${AGENT_HOME}/.secrets/claude-oauth.env"
+if role_tok_ok "$role_tok"; then shared_login=1; fi
 for a in "${AGENTS[@]}"; do
     [[ "$a" =~ ^[a-z0-9-]+$ ]] || continue
     unit_enabled "channel-${a}" || continue

@@ -22,13 +22,20 @@
 #   sudo bash /root/neurootdel-install.sh --rollback   # Jarvis back to the old claude-gateway unit
 #   sudo bash /root/neurootdel-install.sh --solo # «Агент за вечер»: asks for the personal key first
 #                                  # (or NEUROOTDEL_AZV_KEY=...), stops without a valid one
+#   sudo bash /root/neurootdel-install.sh --solo --tariff TEAM   # asks for TEAM features: the signed tariff receipt
+#                                  # of the activation must cover them (docs/tariffs-and-mode-switch.md)
 #   sudo bash /root/neurootdel-install.sh --stage workshop    # stage 1: Jarvis + Richard
 #   sudo bash /root/neurootdel-install.sh --stage intensive   # stage 2: adds Coder + Auditor
+#   sudo bash /root/neurootdel-install.sh --solo --tariff TEAM --roles lead,richard   # TEAM for one client: only the
+#                                  # chosen roles (jarvis coder richard auditor lead; richard = the server doctor, always
+#                                  # required); a later run with a wider --roles adds roles (docs/2068-roles-and-doctor.md)
 #   sudo bash /root/neurootdel-install.sh --azv-owner-rules   # installed «Агент за вечер»: rules 1-4 -> 9-13, Superpowers off
 #   sudo NEUROOTDEL_AZV_KEY=... bash /root/neurootdel-install.sh --update   # installed «Агент за вечер»: current
 #                                  # rules, hooks, soul; copy first, memory and owner files kept, no questions
 #   sudo bash /root/neurootdel-install.sh --update-rollback [dir]   # back to the copy of the last --update
 #   sudo neurootdel-verify                                    # end-of-stage check, any time
+#   sudo bash /root/neurootdel-install.sh --profile gpt-only  # the agent + the server doctor on GPT (Hermes + ChatGPT login), no Claude at all
+#   sudo bash /root/neurootdel-install.sh --profile gpt-only --uninstall   # take that profile off again
 #
 # Every agent has its OWN Telegram bot, and within a stage every bot is required: the installer asks
 # again until the token passes getMe and is not another agent's bot (no tty: stops instead).
@@ -45,8 +52,10 @@
 #   NEUROOTDEL_CODER_BOT_USER     Coder bot @username (no @)
 #   NEUROOTDEL_AUDITOR_BOT_TOKEN  Auditor (Hermes on GPT) bot token, required at --stage intensive
 #   NEUROOTDEL_STAGE              workshop | intensive (same as --stage)
+#   NEUROOTDEL_ROLES              chosen TEAM roles, e.g. lead,richard (same as --roles; richard always in it);
+#                                 only the bots of the chosen roles are required
 #   NEUROOTDEL_AUDITOR_BOT_USER   Auditor bot @username (no @)
-#   NEUROOTDEL_AUDITOR_MODEL      Auditor model on the ChatGPT login (default: AUDITOR_MODEL_DEFAULT)
+#   NEUROOTDEL_AUDITOR_MODEL      Auditor model on the ChatGPT login (default: GPT_MODEL_DEFAULT)
 #   NEUROOTDEL_TG_USER_ID        Operator Telegram numeric ID
 #   NEUROOTDEL_SUPERVISOR_TG_ID   Optional second trusted Telegram numeric ID (installer
 #                                 supervisor) for the starter secrets rule; empty = none
@@ -71,6 +80,9 @@ set -euo pipefail
 # =============================================================================
 
 readonly INSTALLER_VERSION="3.1.0"
+# SOLO GPT build (scripts/build-solo-gpt.sh): the build rewrites this ONE line to "readonly SOLO_GPT_BUILD=1". Here it is
+# a plain 0 that the environment cannot change; a SOLO artifact refuses everything but the gpt-only profile (solo_gpt_guard).
+SOLO_GPT_BUILD=0   #@SOLO_GPT_BUILD@
 readonly PLUGIN_REPO="https://github.com/izmukovvladimir-cyber/dashi-plugin-claude-code.git"
 # Every install gets the SAME plugin code: one pinned commit of the fork (owner-only
 # service commands, d846493). NEUROOTDEL_PLUGIN_COMMIT overrides it (40 hex chars).
@@ -89,7 +101,32 @@ readonly HERMES_INSTALLER_URL="https://raw.githubusercontent.com/NousResearch/he
 readonly HERMES_INSTALLER_SHA256="f4cdb0e20f1aca2c3871a76b962fd4db61510f549cf973759c753ac13349beb5"
 readonly HERMES_API_PORT="8642"
 readonly AUDITOR_PLUGINS=(factcheck secretguard readonly)
-readonly AUDITOR_MODEL_DEFAULT="gpt-6.1-sol"
+# #2068 G1 (Vladimir 12628): ONE GPT model for every Hermes role (lead, richard, jarvis-gpt, coder, auditor, the
+# gpt-only profile). GPT_MODEL_OLD_DEFAULTS: defaults of earlier installers; a home still on one of them is moved to
+# GPT_MODEL_DEFAULT on the next run (a model the owner picked stays). AUDITOR_MODEL_DEFAULT is the old name.
+readonly GPT_MODEL_DEFAULT="gpt-6.3-astra"
+readonly GPT_MODEL_OLD_DEFAULTS=(gpt-6.1-sol)
+readonly AUDITOR_MODEL_DEFAULT="$GPT_MODEL_DEFAULT"
+# TEAM install (#2068): the SECOND engine of every enabled role, installed disabled for lib/agent-mode-switch.sh.
+# The names are its CLAUDE_UNIT / GPT_UNIT tables (main agent hermes-gpt, Coder hermes-coder, Richard hermes-richard,
+# Auditor claude-auditor); see install_second_engines.
+readonly MAIN_GPT_UNIT="hermes-gpt"
+readonly CODER_GPT_UNIT="hermes-coder"
+readonly RICHARD_GPT_UNIT="hermes-richard"
+readonly AUDITOR_CLAUDE_UNIT="claude-auditor"
+readonly AUDITOR_WEBHOOK_PORT="8091"
+# Руководитель (lead, Vladimir 15.12: TEAM = 5 agents): default engine GPT. Primary hermes-lead (Hermes home
+# ~/.hermes-lead, role templates/lead-SOUL.md, its own bot), second engine claude-lead (Claude channel on the owner's
+# shared ~/.claude like Jarvis and Coder, webhook LEAD_WEBHOOK_PORT), both in the switch's tables. Asked at the
+# intensive stage.
+readonly LEAD_UNIT="hermes-lead"
+readonly LEAD_CLAUDE_UNIT="claude-lead"
+readonly LEAD_WEBHOOK_PORT="8092"
+readonly ROLE_GPT_PLUGINS=(factcheck secretguard)
+# Codex team r3 M3: a second engine without these is incomplete; the other plugins may degrade (named)
+readonly ROLE_GPT_PLUGINS_REQUIRED=(secretguard)
+# the files every Hermes plugin template must carry (an empty plugin dir is no plugin)
+readonly HERMES_PLUGIN_FILES=(__init__.py plugin.yaml)
 # Pre-plugin Jarvis (v3.0.x). Kept on disk for --rollback, never deleted.
 readonly LEGACY_GATEWAY_UNIT="claude-gateway"
 readonly LEGACY_GATEWAY_DIR_NAME="claude-gateway"
@@ -106,10 +143,11 @@ readonly TEMPLATE_SHA="93cc7ddf10c03472616a3a32ff7e6ac731ebe6f2"
 readonly SUPERPOWERS_REPO="https://github.com/izmukovvladimir-cyber/superpowers.git"
 readonly SUPERPOWERS_SHA="04bad33282e792ecfd1007a138331f1e6b288eed"
 
-# 6 skills from template + 6 bundled with installer = 12 total (the workshop promises
-# "ten base skills plus skill-finder and codex-check").
+# 6 skills from template + 7 bundled with installer = 13 total (the workshop promises
+# "ten base skills plus skill-finder and codex-check"; skill-creator = Anthropic's official one, Apache-2.0,
+# makes the owner's own skill when skill-finder finds none).
 readonly SKILLS_FROM_TEMPLATE=(groq-voice markdown-new perplexity-research datawrapper excalidraw youtube-transcript)
-readonly SKILLS_FROM_INSTALLER=(onboarding self-compiler quick-reminders present skill-finder codex-check)
+readonly SKILLS_FROM_INSTALLER=(onboarding self-compiler quick-reminders present skill-finder codex-check skill-creator)
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 readonly TEMPLATES_DIR_DEFAULT="${_SCRIPT_DIR}/templates"
@@ -220,7 +258,14 @@ AZV_ACTIVATE_URL="${NEUROOTDEL_AZV_URL:-https://hooks.vladimir-izhmukov.ru/agent
 AZV_MACHINE_ID_FILE="${NEUROOTDEL_AZV_MACHINE_ID_FILE:-/etc/machine-id}"
 AZV_STAGE_DIR="${NEUROOTDEL_AZV_STAGE_DIR:-${INSTALL_STATE_ROOT}/azv}"
 AZV_AGENT_DIR="${NEUROOTDEL_AZV_AGENT_DIR:-${AGENT_HOME}/.claude-lab/jarvis/.claude/azv}"
+# Tariff receipt (#2068): signed by the activation server (Ed25519), checked with lib/azv-receipt.pub by
+# lib/azv-receipt.py, kept here as receipt.json + tariff (root's). SOLO < TEAM < AGENCY.
+AZV_LICENSE_DIR="${NEUROOTDEL_AZV_LICENSE_DIR:-${INSTALL_STATE_ROOT}/license}"
+AZV_TARIFF_ARG=SOLO   # --tariff: the tariff features this run asks for; never from the environment
 SOLO=0
+# Install profile: default (the Claude stack, unchanged) or gpt-only (lib/gpt-only-profile.sh, no Claude).
+PROFILE=default   # changed only by the --profile option, never by the environment
+GPT_UNINSTALL=0
 
 # =============================================================================
 # TERMINAL OUTPUT
@@ -420,10 +465,205 @@ azv_archive_safe() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Tariff receipt (#2068). The activation server records the tariff of each key (from the order) and returns
+# a receipt {key_sha256, server_id, tariff, issued_at, version} signed with its Ed25519 key. Upgrade = a new
+# activation with the key of an upgrade purchase; the receipt cannot be raised here.
+# ---------------------------------------------------------------------------
+
+_azv_receipt() { python3 "${INSTALLER_ROOT}/lib/azv-receipt.py" "$@"; }
+_azv_receipt_pub() { printf '%s' "${INSTALLER_ROOT}/lib/azv-receipt.pub"; }
+
+# azv_requested_need -- the tariff the END STATE of this run needs, known before anything is asked (H5): --tariff,
+# and TEAM whenever Coder or Auditor will be on this server afterwards: --stage / NEUROOTDEL_STAGE intensive, an
+# intensive stage recorded here (an update keeps it), a Coder/Auditor bot already here or its token given.
+azv_requested_need() {
+    local need="${AZV_TARIFF_ARG:-SOLO}" s="${STAGE_ARG:-$(env_value STAGE)}"
+    if [[ "$need" == SOLO ]] && { [[ "$s" == intensive || "$(_stage_recorded)" == intensive ]] \
+            || [[ -n "$(_bot_existing_token coder)" || -n "$(_bot_existing_token auditor)" || -n "$(_bot_existing_token lead)" ]] \
+            || [[ -n "$(env_value CODER_BOT_TOKEN)" || -n "$(env_value AUDITOR_BOT_TOKEN)" || -n "$(env_value LEAD_BOT_TOKEN)" ]] \
+            || _roles_need_team; }; then
+        need=TEAM
+    fi
+    printf '%s\n' "$need"
+}
+
+# azv_final_need -- the same from what this run really installs (after collect_inputs): TEAM when the stage is
+# intensive or Coder / Auditor get installed (their tokens, given or kept), whatever the arguments said.
+azv_final_need() {
+    local need="${AZV_TARIFF_ARG:-SOLO}"
+    if [[ "$need" == SOLO ]] && { [[ "${STAGE:-}" == intensive ]] || coder_wanted || auditor_wanted || lead_wanted; }; then
+        need=TEAM
+    fi
+    printf '%s\n' "$need"
+}
+
+# azv_server -- this run is or touches a «Агент за вечер» install: --solo / --update, the payload is here, or a
+# receipt is. A plain course install (no key ever) is not tariffed.
+azv_server() {
+    [[ "${SOLO:-0}" == 1 || "${UPDATE_MODE:-0}" == 1 || -d "$AZV_AGENT_DIR" \
+        || -e "${AZV_LICENSE_DIR}/receipt.json" || -e "${AZV_LICENSE_DIR}/tariff" ]]
+}
+
+# azv_tariff_gate -- every path that turns TEAM capabilities on goes through here before the first install step
+# (main, after collect_inputs): on a «Агент за вечер» server the stored receipt must cover azv_final_need.
+# It is also the engine guard of every such install path (Codex r2 H-R2-4): a plain run (no --solo / --update) on a
+# server switched to the GPT engine would install and start Claude next to it; refused here, under the state lock
+# (no mode switch can start in between), before install_jarvis and enable_services.
+azv_tariff_gate() {
+    local need
+    azv_server || return 0
+    azv_state_lock
+    azv_mode_guard
+    need=$(azv_final_need)
+    AZV_LICENSE_CHECK "$need" \
+        || die "Тариф этого сервера не покрывает то, что ставит этот запуск (нужен ${need}: Coder/Auditor или --tariff). Ничего не установлено."
+}
+
+# azv_engine_guard -- the first step of main on every Claude install path (Codex r2 H-R2-4): on a «Агент за вечер»
+# server switched to the GPT engine nothing is installed at all (no packages, no Claude CLI, no agent files), under
+# the state lock. azv_tariff_gate checks again later; azv_activate / _update_lock check on their own paths too.
+azv_engine_guard() {
+    azv_server || return 0
+    azv_state_lock
+    azv_mode_guard
+}
+
+# azv_state_lock -- one root-owned lock for every change of the licence or the engine: --solo activation,
+# --update, --update-rollback and agent-mode-switch.sh take the same file (M2). Held until the process exits.
+AZV_STATE_LOCK_FD=""
+azv_state_lock() {
+    [[ -z "$AZV_STATE_LOCK_FD" ]] || return 0
+    local d
+    d=$(dirname "$AZV_LICENSE_DIR")
+    install -d -m 0755 "$d" || die "Не удалось создать ${d}. Ничего не менял."
+    exec {AZV_STATE_LOCK_FD}>"${d}/state.lock" || die "Не удалось взять замок ${d}/state.lock. Ничего не менял."
+    if ! flock -n "$AZV_STATE_LOCK_FD"; then
+        AZV_STATE_LOCK_FD=""
+        die "Сейчас идёт другое изменение (обновление, откат, активация или смена режима). Дождись конца и запусти снова. Ничего не менял."
+    fi
+}
+
+# azv_mode_guard -- this installer (re)starts the Claude engine (channel-jarvis) and its --update stops/copies only
+# the Claude side: on a server switched to the GPT engine (agent-mode-switch.sh, mode file "gpt") it would run two
+# engines on one bot. Refuse before the agent is touched (activation, update, update-rollback, the tariff gate of
+# every other install path); the owner switches back first (root request `mode claude`).
+# A switch that did not finish (marker switch-unfinished next to the mode file: rollback rc 6 or a run killed half
+# way) may have left both engines up whatever the mode file says: refused too until the owner ran
+# `agent-mode-switch.sh resolved` (Codex r3 H-R3-1).
+AZV_GPT_RERUN_SAID=0
+azv_mode_guard() {
+    local f="${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}" u
+    u="$(dirname "$f")/switch-unfinished"
+    if [[ -e "$u" || -L "$u" ]]; then
+        die "Смена движка (Claude/GPT) не завершилась (${u}): могут работать оба движка сразу. Верни состояние по резервной копии, которую назвал переключатель, затем: sudo bash ${GUARD_LIB_DIR:-/usr/local/lib/${AGENT_USER}}/agent-mode-switch.sh resolved. Агента не трогал."
+    fi
+    if [[ -f "$f" && "$(head -n1 "$f" 2>/dev/null)" == gpt ]]; then
+        if _gpt_first_rerun; then
+            (( AZV_GPT_RERUN_SAID )) && return 0
+            AZV_GPT_RERUN_SAID=1
+            log "Режим GPT сохраняется (${f}): команда по ролям (${TEAM_ROLES_SEL}) без входа в Claude, вернуться на Claude нельзя. Установщик продолжает в режиме GPT, Claude-движки не запускает."
+            return 0
+        fi
+        die "Агент сейчас на движке GPT (${f}). Сначала верни режим Claude (заявка \`mode claude\`), потом запускай установщик. Агента не трогал."
+    fi
+}
+
+# _gpt_first_rerun -- #2068 D2: a plain installer run (not --solo / --update / rollback, default profile) with a role
+# selection on a server with NO Claude login at all (the GPT-first case of H1, _team_gpt_start): there is no Claude to
+# return to, so a mode gpt server may be re-run (finish the install after the ChatGPT logins, add roles later); the
+# run keeps GPT mode (enable_services starts the GPT engines only). With a Claude login the owner switches back first.
+# Review R1: the predicate IS _team_gpt_start (selection + dual_engine_wanted + no Claude login), the one
+# enable_services takes the GPT path on, so the guard never admits a run that would then start Claude engines next to
+# the GPT ones (a selection without a TEAM role on a SOLO tariff), and admits a --solo re-run of a GPT-first TEAM.
+_gpt_first_rerun() {
+    [[ "${UPDATE_MODE:-0}" != 1 ]] || return 1
+    _team_gpt_start
+}
+
+# _azv_license_msg <rc> -- the owner's sentence for a refused receipt (azv-receipt.py verify exit codes).
+_azv_license_msg() {
+    case "$1" in
+        4) printf 'квитанция выдана на другой ключ' ;;
+        5) printf 'квитанция выдана на другой сервер' ;;
+        6) printf 'тариф в квитанции ниже нужного (повышение тарифа: новая покупка и новая активация с новым ключом)' ;;
+        7) printf 'файл тарифа на сервере правили руками, он не совпадает с подписанной квитанцией' ;;
+        *) printf 'подпись квитанции не сходится или квитанция повреждена' ;;
+    esac
+}
+
+# AZV_LICENSE_CHECK <feature|tariff> [--allow-missing | --missing-ok] [--legacy-ok] -- the real licence check
+# (sibling of the SOLO GPT hook SOLO_LICENSE_CHECK): the receipt stored on this server must carry the server's
+# signature, be issued for THIS server, match the plain tariff file, and cover the feature. rc 0 = licensed;
+# anything else = refuse (message on stderr). An interrupted licence write is finished (or dropped) FIRST, and
+# only then is it decided whether a receipt is there (Codex r2 H-R2-5).
+#   --allow-missing  no stored receipt at all is fine (an r29 install before receipts; the activation of this run
+#                    brings one); a present one is checked for integrity only (SOLO), never skipped;
+#   --missing-ok     no stored receipt at all is fine; a present one must cover the feature in full (--update);
+#   --legacy-ok      a receipt stored before key.sha256 existed (49407cb: receipt.json + tariff, no key.sha256)
+#                    is checked without the key binding. Only for runs where an online activation with the key
+#                    follows before anything is installed (--solo, --update): it stores key.sha256 (H-R2-1).
+#                    Offline checks (the tariff gate, the mode switch) still refuse such a receipt.
+AZV_LICENSE_CHECK() {
+    local need=$1 mhash out rc=0 keysha missing=refuse legacy=0 a
+    shift
+    for a in "$@"; do
+        case "$a" in
+            --allow-missing) missing=integrity ;;
+            --missing-ok) missing=need ;;
+            --legacy-ok) legacy=1 ;;
+            *) err "AZV_LICENSE_CHECK: unknown option ${a}"; return 2 ;;
+        esac
+    done
+    # recover below may write the licence dir: never next to a running store / mode switch (re-entrant lock)
+    azv_state_lock
+    # a licence write cut half way is finished (or dropped) first: receipt + tariff + key always one generation
+    if [[ -d "$AZV_LICENSE_DIR" ]] && ! out=$(_azv_receipt recover --dir "$AZV_LICENSE_DIR" 2>&1); then
+        err "Квитанция тарифа не принята: запись лицензии прервана и не восстанавливается (${out##*azv-receipt: }). Ничего не менял. Напиши куратору."
+        return 3
+    fi
+    if [[ ! -e "${AZV_LICENSE_DIR}/receipt.json" && ! -e "${AZV_LICENSE_DIR}/tariff" ]]; then
+        [[ "$missing" != refuse ]] && return 0
+        err "Нет квитанции тарифа (${AZV_LICENSE_DIR}/receipt.json): сначала активация ключом, sudo bash ${UPDATE_SCRIPT_PATH} --solo"
+        return 3
+    fi
+    mhash=$(azv_machine_hash) || { err "Не удалось прочитать ${AZV_MACHINE_ID_FILE}: квитанцию не с чем сверить."; return 3; }
+    # M4: the stored receipt must be the one of the key this installation was activated with (key.sha256 is
+    # written in the same generation); an older receipt of another key on this server does not count.
+    keysha=$(head -c 65 "${AZV_LICENSE_DIR}/key.sha256" 2>/dev/null | tr -d '[:space:]') || keysha=""
+    if [[ ! "$keysha" =~ ^[0-9a-f]{64}$ ]]; then
+        if [[ "$legacy" == 1 && ! -e "${AZV_LICENSE_DIR}/key.sha256" && ! -L "${AZV_LICENSE_DIR}/key.sha256" ]]; then
+            keysha=""   # signature, server and tariff file still checked below; the activation binds the key
+            log "Квитанция тарифа без привязки к ключу (старый формат): проверяю подпись и сервер, ключ привяжет активация этого запуска."
+        else
+            err "Квитанция тарифа не принята: она не привязана к ключу этой установки (нет ${AZV_LICENSE_DIR}/key.sha256). Активируй ключ заново: sudo bash ${UPDATE_SCRIPT_PATH} --solo"
+            return 3
+        fi
+    fi
+    [[ "$missing" == integrity ]] && need=SOLO   # integrity only: the new activation is checked against the need
+    out=$(_azv_receipt verify --receipt "${AZV_LICENSE_DIR}/receipt.json" --pubkey "$(_azv_receipt_pub)" \
+        --server-id "$mhash" --tariff-file "${AZV_LICENSE_DIR}/tariff" --key-sha "$keysha" --need "$need" 2>&1) || rc=$?
+    if [[ "$rc" != 0 ]]; then
+        err "Квитанция тарифа не принята: $(_azv_license_msg "$rc"). Ничего не менял. Напиши куратору."
+        return "$rc"
+    fi
+    log "Квитанция тарифа: ${out}"
+}
+
+# azv_license_store <receipt file> <key sha256> -- the verified receipt, its tariff and the key hash into
+# AZV_LICENSE_DIR (root's) as one generation (M1): azv-receipt.py store journals the write, so a cut leaves
+# the old generation or one that the next check finishes, never a new receipt beside an old tariff.
+azv_license_store() {
+    local src=$1 keysha=$2 tariff
+    tariff=$(_azv_receipt store --dir "$AZV_LICENSE_DIR" --receipt "$src" --key-sha "$keysha" 2>&1) \
+        || die "Квитанция тарифа не записалась (${tariff##*azv-receipt: }). Напиши куратору."
+    AZV_TARIFF="$tariff"
+}
+
 # azv_activate -- step 0b of --solo: no valid key for this server, no install.
 azv_activate() {
     step 0b "Активация личного ключа «Агент за вечер»"
-    local key="" mhash body code archive msg
+    local key="" mhash body code archive msg hdrs rvalue receipt keysha need out rc=0
     prompt_or_env key NEUROOTDEL_AZV_KEY "Личный ключ (AZV-XXXX-XXXX-XXXX-XXXX)" "" --secret
     key="${key//[[:space:]]/}"
     if [[ -z "$key" ]]; then
@@ -434,11 +674,20 @@ azv_activate() {
     fi
     mhash=$(azv_machine_hash) \
         || die "Не удалось прочитать ${AZV_MACHINE_ID_FILE}, без него ключ к серверу не привязать. Напиши куратору."
+    need=$(azv_requested_need)
+    # One licence change at a time, and none during an update/rollback/mode switch (M2); checks after the lock.
+    azv_state_lock
+    azv_mode_guard
+    # A receipt already here must still be the signed one (a locally edited receipt or tariff file stops the run).
+    # A receipt of the format before key.sha256 is re-activated here (H-R2-1): this activation binds the key.
+    AZV_LICENSE_CHECK SOLO --allow-missing --legacy-ok || die "Квитанция тарифа на сервере изменена. Ничего не установлено."
     archive=$(mktemp)
-    TMPFILES+=("$archive")
+    hdrs=$(mktemp)
+    receipt=$(mktemp)
+    TMPFILES+=("$archive" "$hdrs" "$receipt")
     body=$(printf '{"key":"%s","machine_hash":"%s"}' "$key" "$mhash")
     # No --retry: a POST may already have bound the key, and 429 retries burn the limit.
-    code=$(curl -sS --max-time 60 -o "$archive" -w '%{http_code}' \
+    code=$(curl -sS --max-time 60 -o "$archive" -D "$hdrs" -w '%{http_code}' \
         -H 'Content-Type: application/json' --data-binary "$body" \
         "$AZV_ACTIVATE_URL" 2>/dev/null) || code="000"
     case "$code" in
@@ -452,17 +701,38 @@ azv_activate() {
             die "Активация не прошла (код ${code}). ${msg:-Напиши куратору.}"
             ;;
     esac
+    # The tariff receipt: signature of the activation server, this key, this server, the tariff this run needs.
+    rvalue=$(tr -d '\r' < "$hdrs" | sed -n 's/^[Xx]-[Aa][Zz][Vv]-[Rr]eceipt:[[:space:]]*//p' | tail -n 1)
+    [[ -n "$rvalue" ]] \
+        || die "Сервер активации не прислал квитанцию тарифа. Ничего не установлено. Напиши куратору."
+    printf '%s\n' "$rvalue" > "${receipt}.hdr"
+    TMPFILES+=("${receipt}.hdr")
+    _azv_receipt from-header "${receipt}.hdr" "$receipt" 2>/dev/null \
+        || die "Квитанция тарифа повреждена. Ничего не установлено. Напиши куратору."
+    keysha=$(_azv_receipt keysha "$key" 2>/dev/null) \
+        || die "Ключ не сверить с квитанцией (вид AZV-XXXX-XXXX-XXXX-XXXX). Ничего не установлено. Напиши куратору."
+    out=$(_azv_receipt verify --receipt "$receipt" --pubkey "$(_azv_receipt_pub)" --key-sha "$keysha" \
+        --server-id "$mhash" --need "$need" 2>&1) || rc=$?
+    [[ "$rc" == 0 ]] \
+        || die "Квитанция тарифа не принята: $(_azv_license_msg "$rc"). Ничего не установлено. Напиши куратору."
     azv_archive_safe "$archive" \
         || die "Архив от сервера активации повреждён. Запусти установщик снова или напиши куратору."
     rm -rf "${AZV_STAGE_DIR:?}"
     install -d -m 0700 "$AZV_STAGE_DIR"
     tar -xzf "$archive" -C "$AZV_STAGE_DIR" --no-same-owner --no-same-permissions \
         || die "Не удалось распаковать материалы. Запусти установщик снова."
+    # stored only once the materials are unpacked (M1): a failed unpack keeps the previous receipt
+    azv_license_store "$receipt" "$keysha"
+    ok "Квитанция тарифа принята: ${out}"
     ok "Ключ принят, личные материалы агента получены"
 }
 
 # azv_install_payload -- the unlocked part goes into the agent workspace (after install_jarvis).
 azv_install_payload() {
+    if ! role_selected jarvis; then
+        log "Личные материалы агента не раскладываю: Jarvis не выбран (роли: ${TEAM_ROLES_SEL})."
+        return 0
+    fi
     step 9b "Раскладываю личные материалы агента"
     [[ -d "$AZV_STAGE_DIR" ]] || die "Нет материалов активации (${AZV_STAGE_DIR}). Запусти установщик с --solo снова."
     # Written as the agent user, never as root: the target is in the agent's own
@@ -703,6 +973,7 @@ preflight() {
     # templates/ or skills/ dirs. Clone the installer repo into a tmp dir and
     # re-point TEMPLATES_DIR / INSTALLER_ROOT to that clone.
     if [[ ! -d "$TEMPLATES_DIR" ]]; then
+        [[ "$SOLO_GPT_BUILD" != 1 ]] || die "Templates not found at ${TEMPLATES_DIR}: the SOLO GPT artifact is complete as shipped and never fetches the full installer repo."
         if ! command -v git &>/dev/null; then
             apt_get update -qq
             apt_get install -y -qq git
@@ -812,6 +1083,11 @@ apt_install_missing() {
     # right before its own install (a set is only as safe as its own run).
     for pkg in "${missing[@]}"; do
         if ! _apt_install_checked "$pkg"; then
+            # a required Python package goes on to install_required_py_pkgs (#2068 D1): no command for the owner
+            if [[ " ${APT_REQUIRED_PY[*]} " == *" ${pkg} "* ]]; then
+                log "apt: ${pkg} touches installed packages (${APT_LAST_BLOCK}); required -- installed below."
+                continue
+            fi
             APT_SKIPPED+=("$pkg")
             warn "apt: ${pkg} NOT installed -- it would upgrade/remove installed packages: ${APT_LAST_BLOCK}. If that is fine: sudo apt-get install ${pkg}"
         fi
@@ -823,6 +1099,34 @@ apt_install_missing() {
 # tmux unit, bun's unzip, crontab, Richard's venv + the embedded helpers.
 APT_REQUIRED=(ca-certificates curl git jq rsync sudo tmux unzip cron)
 APT_REQUIRED_PY=(python3 python3-venv)
+
+# install_required_py_pkgs -- #2068 D1: the Python packages the run cannot do without (APT_REQUIRED_PY) are
+# installed by Step 1 itself even when their dry run upgrades installed packages: on a clean Ubuntu 24.04
+# python3-venv pulls a newer python3.12 / libpython3.12-stdlib from -updates, so the safe path above skips it
+# and the run used to stop with a command for the owner that does exactly this. The upgrades are logged.
+# A dry run that would REMOVE anything (or does not resolve) is never forced: require_step_packages stops then.
+install_required_py_pkgs() {
+    local pkg touched
+    for pkg in "${APT_REQUIRED_PY[@]}"; do
+        if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+            continue
+        fi
+        if ! touched=$(_apt_touches_installed "$pkg"); then
+            warn "apt: ${pkg} (required) does not resolve; Step 1 stops below."
+            continue
+        fi
+        if [[ " ${touched} " == *" remove:"* ]]; then
+            warn "apt: ${pkg} (required) NOT installed -- it would remove installed packages: ${touched% }"
+            continue
+        fi
+        log "apt: installing required ${pkg}"
+        # review R2: --no-remove makes apt itself refuse a removal the dry run above did not show (a changed mirror)
+        apt_get install -y -qq --no-upgrade --no-remove "$pkg" || die "apt-get install ${pkg} failed."
+        if [[ -n "${touched// /}" ]]; then
+            log "apt: ${pkg} (required): попутно обновлены: ${touched% }"
+        fi
+    done
+}
 
 # require_step_packages -- stop BEFORE any agent is installed when a required
 # package is missing, so a failed run leaves no half-installed server and a
@@ -878,6 +1182,7 @@ install_apt_deps() {
             apt_install_missing python3 python3-venv python3-pip python3-dev
             ;;
     esac
+    install_required_py_pkgs
 
     local py_ver
     py_ver=$(python3 --version 2>&1 | awk '{print $2}')
@@ -1059,7 +1364,8 @@ JARVIS_BOT_TOKEN=""
 JARVIS_BOT_USERNAME=""
 RICHARD_BOT_TOKEN=""
 RICHARD_BOT_USERNAME=""
-# --solo without a Richard bot (decision #1902): his step is skipped, the install goes on.
+# 1 = Richard's step skipped. Only --update of a server installed without him (decision #1902) sets it; a new --solo
+# install requires the doctor (#2068, 12741).
 RICHARD_SKIPPED=0
 # --solo with no tty and no Jarvis token anywhere (#1920 a): Jarvis is installed, channel-jarvis stays off.
 JARVIS_SKIPPED=0
@@ -1070,6 +1376,20 @@ CODER_INSTALLED=0
 AUDITOR_BOT_TOKEN=""
 AUDITOR_BOT_USERNAME=""
 AUDITOR_INSTALLED=0
+# Руководитель (lead) bot (fifth bot), required at the intensive stage like Coder and Auditor.
+LEAD_BOT_TOKEN=""
+LEAD_BOT_USERNAME=""
+LEAD_INSTALLED=0
+LEAD_ENGINE_OK=0      # install_lead: config and the required plugin (secretguard) are on; enable_services needs it
+# Codex team r6 H-R6-6: an earlier run installed the lead (its units, stamps or home are here) but no token for it is
+# there now: the role is still part of the TEAM and ends incomplete (never skipped like a server that had no lead)
+LEAD_PRESENT=0
+# Codex team r6 H-R6-1: main() sets the TEAM-preparation state before the first engine of the team changes
+# (team_prep_begin) and only team_prep_finish removes it, once the second engines (TEAM_PREP_READY, set by
+# install_second_engines), the lead's primary engine and the shared Claude hooks are all in place and (Codex team r7
+# H-R7-1) enable_services has run with every role of the install enabled in systemd
+TEAM_PREP_HOLD=0
+TEAM_PREP_READY=0
 TG_USER_ID=""
 # Optional second trusted id (installer supervisor), NEUROOTDEL_SUPERVISOR_TG_ID; empty = none.
 SUPERVISOR_TG_ID=""
@@ -1114,7 +1434,7 @@ _legacy_gateway_token() {
 # _bot_label <agent> -- the name the student sees.
 _bot_label() {
     case "$1" in
-        jarvis) echo Jarvis ;; richard) echo Richard ;; coder) echo Coder ;; auditor) echo Auditor ;;
+        jarvis) echo Jarvis ;; richard) echo Richard ;; coder) echo Coder ;; auditor) echo Auditor ;; lead) echo Lead ;;
     esac
 }
 
@@ -1129,6 +1449,7 @@ _bot_existing_token() {
         richard) t=$(_env_token "${RICHARD_HOME}/.env") ;;
         coder)   t=$(_env_token "${CODER_ENV_DIR}/channel.env") ;;
         auditor) t=$(_auditor_env_token) ;;
+        lead)    t=$(_lead_env_token) ;;
     esac
     printf '%s' "$t"
 }
@@ -1139,7 +1460,7 @@ _bot_existing_token() {
 _bot_clash() {
     local self=$1 id="${2%%:*}" a var t
     [[ -n "$id" ]] || return 1
-    for a in jarvis richard coder auditor; do
+    for a in jarvis richard coder auditor lead; do
         [[ "$a" == "$self" ]] && continue
         var="${a^^}_BOT_TOKEN"
         for t in "${!var:-}" "$(_bot_existing_token "$a")"; do
@@ -1219,35 +1540,160 @@ collect_bot_token() {
     done
 }
 
+# solo_doctor_guard -- a new --solo (Claude) install (not --update) needs the doctor's bot like every build (#2068, Vladimir 12741). Without a tty the
+# token must be in the env or already on this server; refused before anything is installed or written.
+solo_doctor_guard() {
+    [[ "$SOLO" == "1" && "$UPDATE_MODE" != "1" ]] || return 0
+    is_noninteractive || return 0
+    [[ -n "$(env_value RICHARD_BOT_TOKEN)" || -n "$(_bot_existing_token richard)" ]] && return 0
+    die "Доктор обязателен: --solo ставится вместе с доктором сервера (Richard), нужен токен его собственного Telegram-бота в NEUROOTDEL_RICHARD_BOT_TOKEN (бот из @BotFather, не бот агента). The server doctor (Richard) is mandatory in --solo: give the token of his own Telegram bot in NEUROOTDEL_RICHARD_BOT_TOKEN. Nothing was changed."
+}
+
 # _stage_recorded -- INSTALL_STAGE from this server's guard.conf, empty if none.
 _stage_recorded() {
     _guard_conf_get "${GUARD_LIB_DIR}/guard.conf" INSTALL_STAGE
+}
+
+# --- TEAM role selection (#2068, decision 2 of 17.12.2026) -------------------------------------------------------------
+# `--roles lead,richard` (or NEUROOTDEL_ROLES in the env file) installs only the named roles, names as in the code:
+# jarvis (main agent), coder, richard (server doctor), auditor, lead (Руководитель). Without a selection nothing changes:
+# every role of the stage, as before. A role that is not chosen is not installed at all (no bot asked, no unit, no
+# workspace or Hermes home); its token is not required. The doctor is in every selection (decision 1: a server doctor
+# in every build). The selection is kept in guard.conf (TEAM_ROLES) for a later run, neurootdel-verify and
+# lib/agent-mode-switch.sh (its main agent when jarvis is not chosen). A later run with a wider --roles adds roles on
+# top of the installed ones; a role already installed is never dropped by a run (a narrower list keeps it).
+readonly TEAM_ROLE_NAMES=(jarvis coder richard auditor lead)
+ROLES_ARG=""        # --roles of this run
+TEAM_ROLES_SEL=""   # the selection of this install, in TEAM_ROLE_NAMES order; empty = no selection (every role)
+
+# role_selected <role> -- the role belongs to this install (always, when there is no selection)
+role_selected() { [[ -z "$TEAM_ROLES_SEL" || ",${TEAM_ROLES_SEL}," == *",$1,"* ]]; }
+# _team_main_role -- the main agent of this install as lib/agent-mode-switch.sh picks it (MAIN): jarvis, unless the
+# selection leaves Jarvis out; then the first chosen role of lead, coder, auditor, richard (H1: guard.conf MAIN_AGENT,
+# so auth-watch / offsite alerts reach a session that exists)
+_team_main_role() {
+    local r
+    if role_selected jarvis; then printf 'jarvis'; return 0; fi
+    for r in lead coder auditor richard; do
+        if role_selected "$r"; then printf '%s' "$r"; return 0; fi
+    done
+    printf 'jarvis'
+}
+# _roles_need_team -- the selection holds a role of the intensive stage (TEAM): Coder, Auditor or Lead
+_roles_need_team() { [[ ",${TEAM_ROLES_SEL}," =~ ,(coder|auditor|lead), ]]; }
+
+# _roles_canon <list> -- a comma / space separated role list -> "a,b" in TEAM_ROLE_NAMES order, each role once.
+# rc 1 and the first unknown name on stdout when a name is not a role.
+_roles_canon() {
+    local r n out="" ok
+    local -a names=()
+    local -A want=()
+    [[ "$1" =~ ^[a-z,[:space:]]*$ ]] || { printf '%s' "$1"; return 1; }
+    read -r -a names <<<"${1//,/ }"
+    for r in "${names[@]}"; do
+        ok=0
+        for n in "${TEAM_ROLE_NAMES[@]}"; do [[ "$r" == "$n" ]] && ok=1; done
+        (( ok )) || { printf '%s' "$r"; return 1; }
+        want[$r]=1
+    done
+    for n in "${TEAM_ROLE_NAMES[@]}"; do
+        if [[ -n "${want[$n]:-}" ]]; then out+="${out:+,}${n}"; fi
+    done
+    printf '%s' "$out"
+}
+
+# resolve_team_roles -- TEAM_ROLES_SEL from --roles / NEUROOTDEL_ROLES and the selection an earlier run recorded in
+# guard.conf (TEAM_ROLES). Runs in main before anything is installed or changed: every refusal leaves the server as it was.
+resolve_team_roles() {
+    local req="${ROLES_ARG:-$(env_value ROLES)}" rec sel merged
+    rec=$(_guard_conf_get "${GUARD_LIB_DIR}/guard.conf" TEAM_ROLES)
+    if [[ -n "$rec" ]]; then
+        rec=$(_roles_canon "$rec") \
+            || die "${GUARD_LIB_DIR}/guard.conf: TEAM_ROLES names an unknown role (${rec}). Fix or remove that line. Nothing was changed."
+    fi
+    if [[ -z "$req" ]]; then
+        TEAM_ROLES_SEL="$rec"
+        [[ -z "$rec" ]] || log "Roles of this install (recorded in ${GUARD_LIB_DIR}/guard.conf): ${rec}."
+        return 0
+    fi
+    sel=$(_roles_canon "$req") \
+        || die "--roles: '${sel}' is not a role. Roles: ${TEAM_ROLE_NAMES[*]} (e.g. --roles lead,richard). Nothing was changed."
+    [[ -n "$sel" ]] || die "--roles is empty. Roles: ${TEAM_ROLE_NAMES[*]} (e.g. --roles lead,richard). Nothing was changed."
+    [[ ",${sel}," == *,richard,* ]] \
+        || die "Доктор обязателен: роль richard (доктор сервера) входит в каждую сборку, добавь её: --roles ${sel},richard. The server doctor (richard) is mandatory in every build. Nothing was changed."
+    if [[ -z "$rec" && -n "$(_stage_recorded)" ]]; then
+        die "This server is already installed with every role of its stage (no role selection in ${GUARD_LIB_DIR}/guard.conf): --roles cannot narrow it. Run the installer without --roles. Nothing was changed."
+    fi
+    if [[ -n "$rec" ]]; then
+        merged=$(_roles_canon "${rec},${sel}")
+        [[ "$merged" == "$sel" ]] \
+            || warn "Roles already installed here stay (the installer never removes a role): ${rec}. Roles of this run: ${merged}."
+        sel="$merged"
+    fi
+    TEAM_ROLES_SEL="$sel"
+    log "Roles of this install: ${TEAM_ROLES_SEL} (only these are installed; every one needs its own bot)."
+}
+
+# team_mem_preflight -- #2068 D4: a role selection runs one Hermes gateway per role in GPT mode (and a Claude engine
+# per role on Claude); 5 of them did not fit a 2-CPU / 4 GB / no-swap host (load 110). Before anything is installed:
+# RAM (MemTotal) below TEAM_MEM_BASE_MB + TEAM_MEM_ROLE_MB per chosen role = refused with the numbers, unless
+# NEUROOTDEL_SKIP_MEM_CHECK=1 (then a warning). No selection (default installs) and --update: no check.
+readonly TEAM_MEM_BASE_MB=2048 TEAM_MEM_ROLE_MB=512
+_mem_total_mb() { awk '/^MemTotal:/ {printf "%d\n", $2 / 1024; exit}' /proc/meminfo 2>/dev/null; }
+_mb_gb() { awk -v m="$1" 'BEGIN {printf "%.1f", m / 1024}'; }
+team_mem_preflight() {
+    local n have need txt
+    [[ -n "$TEAM_ROLES_SEL" && "${UPDATE_MODE:-0}" != 1 ]] || return 0
+    n=$(tr ',' '\n' <<<"$TEAM_ROLES_SEL" | grep -c .)
+    need=$(( TEAM_MEM_BASE_MB + TEAM_MEM_ROLE_MB * n ))
+    have=$(_mem_total_mb)
+    if [[ ! "$have" =~ ^[0-9]+$ ]]; then
+        warn "Объём памяти сервера не прочитан (/proc/meminfo): проверка памяти для ролей пропущена."
+        return 0
+    fi
+    (( have >= need )) && return 0
+    txt="Не хватает памяти для выбранных ролей: ролей ${n} (${TEAM_ROLES_SEL}), нужно примерно $(_mb_gb "$need") ГБ (база $(_mb_gb "$TEAM_MEM_BASE_MB") ГБ + $(_mb_gb "$TEAM_MEM_ROLE_MB") ГБ на роль), на сервере $(_mb_gb "$have") ГБ. Каждая роль держит свой шлюз Hermes, на таком сервере они не поместятся и сервер встанет под нагрузкой."
+    if [[ "$(env_value SKIP_MEM_CHECK)" == 1 ]]; then
+        warn "${txt} Продолжаю: задано NEUROOTDEL_SKIP_MEM_CHECK=1."
+        return 0
+    fi
+    die "${txt} Выбери меньше ролей (--roles), возьми сервер с памятью от $(_mb_gb "$need") ГБ, или, если уверен, запусти с NEUROOTDEL_SKIP_MEM_CHECK=1. Ничего не установлено."
 }
 
 # resolve_stage -- STAGE from, in order: --stage, NEUROOTDEL_STAGE, --solo (workshop), this server
 # (intensive when guard.conf says so or Coder/Auditor already have a bot here or their tokens are
 # given), the student's answer (tty), else workshop with a line saying how to add the intensive.
 resolve_stage() {
-    local s="${STAGE_ARG:-$(env_value STAGE)}" ans=""
+    local s="${STAGE_ARG:-$(env_value STAGE)}" ans="" want=workshop
+    if [[ -n "$TEAM_ROLES_SEL" ]]; then
+        # a role selection decides the stage: Coder, Auditor or Lead chosen = intensive (TEAM), else workshop
+        if _roles_need_team; then want=intensive; fi
+        [[ -z "$s" || "$s" == "$want" ]] \
+            || die "--stage ${s} does not match the chosen roles ${TEAM_ROLES_SEL} (${want} stage): drop --stage, --roles decides."
+        STAGE="$want"
+        log "Install stage: ${STAGE}, chosen roles: ${TEAM_ROLES_SEL} (every role has its own bot; a role not chosen is not installed)."
+        return 0
+    fi
     if [[ -n "$s" ]]; then
         [[ "$s" == workshop || "$s" == intensive ]] || die "Stage must be workshop or intensive (got: ${s})."
         STAGE="$s"
     elif [[ "${SOLO:-0}" == "1" ]]; then
         STAGE=workshop
     elif [[ "$(_stage_recorded)" == intensive || -n "$(_bot_existing_token coder)" || -n "$(_bot_existing_token auditor)" \
-            || -n "$(env_value CODER_BOT_TOKEN)" || -n "$(env_value AUDITOR_BOT_TOKEN)" ]]; then
+            || -n "$(_bot_existing_token lead)" || -n "$(env_value CODER_BOT_TOKEN)" || -n "$(env_value AUDITOR_BOT_TOKEN)" \
+            || -n "$(env_value LEAD_BOT_TOKEN)" ]]; then
         STAGE=intensive
     elif ! is_noninteractive; then
         while [[ "$ans" != 1 && "$ans" != 2 ]]; do
-            _tty_read ans "Этап установки: 1 = мастер-класс (Jarvis и Richard), 2 = интенсив (ещё Coder и Auditor): " \
+            _tty_read ans "Этап установки: 1 = мастер-класс (Jarvis и Richard), 2 = интенсив (ещё Coder, Auditor и Руководитель): " \
                 || die "No answer to the stage question: run with --stage workshop or --stage intensive."
         done
         STAGE=$([[ "$ans" == 2 ]] && echo intensive || echo workshop)
     else
         STAGE=workshop
-        warn "No --stage given: workshop stage (Jarvis + Richard). Coder and Auditor: sudo bash install.sh --stage intensive"
+        warn "No --stage given: workshop stage (Jarvis + Richard). Coder, Auditor and Lead: sudo bash install.sh --stage intensive"
     fi
-    log "Install stage: ${STAGE} ($([[ "$STAGE" == intensive ]] && echo "Jarvis, Richard, Coder, Auditor" || echo "Jarvis, Richard"); every agent has its own bot)."
+    log "Install stage: ${STAGE} ($([[ "$STAGE" == intensive ]] && echo "Jarvis, Richard, Coder, Auditor, Lead" || echo "Jarvis, Richard"); every agent has its own bot)."
 }
 
 # Roles of this install (resolve_role_settings): names, explicit model ids, brief location.
@@ -1316,7 +1762,7 @@ collect_inputs() {
         cat <<BRIEF
 
 The installer will now ask a few questions. Every agent needs its OWN Telegram bot:
-$([[ "$STAGE" == intensive ]] && echo "FOUR bots this stage (Jarvis, Richard, Coder, Auditor)" || echo "TWO bots this stage (Jarvis, Richard)"), create them in @BotFather beforehand
+$([[ -n "$TEAM_ROLES_SEL" ]] && echo "ONE bot for each chosen role (${TEAM_ROLES_SEL})" && exit 0; [[ "$STAGE" == intensive ]] && echo "FIVE bots this stage (Jarvis, Richard, Coder, Auditor, Lead = Руководитель)" || echo "TWO bots this stage (Jarvis, Richard)"), create them in @BotFather beforehand
 (docs/lesson-create-bots.md), and your numeric Telegram user ID (from @userinfobot).
 Every bot is required: a wrong token is asked again. Tokens are hidden while typing.
 
@@ -1342,28 +1788,39 @@ BRIEF
     prompt_or_env OPERATOR_LANGUAGE NEUROOTDEL_LANGUAGE   "Язык общения (English / Russian / ...)" "${saved_lang:-Russian}"
     prompt_or_env OPERATOR_TIMEZONE NEUROOTDEL_TIMEZONE   "Таймзона (IANA: Europe/Moscow, Asia/Bangkok, ...)" "${saved_tz:-Europe/Moscow}"
 
-    if [[ "$SOLO" == "1" ]] && is_noninteractive; then
+    if ! role_selected jarvis; then
+        log "Jarvis (main agent) is not among the chosen roles (${TEAM_ROLES_SEL}): its bot is not asked."
+    elif [[ "$SOLO" == "1" ]] && is_noninteractive; then
         # The guide runs --solo through «!» in Claude Code (no tty) before the bot exists (ch. 8).
         collect_bot_token jarvis optional || JARVIS_SKIPPED=1
     else
         collect_bot_token jarvis
     fi
-    if [[ "$SOLO" == "1" ]]; then
+    # the doctor is in every build: his bot is required in --solo too (#2068 decision 1, Vladimir 12741). --update only
+    # refreshes what is on the server: a server installed without him (#1902) is updated as it was, no doctor added.
+    if [[ "$SOLO" == "1" && "$UPDATE_MODE" == "1" && -z "$TEAM_ROLES_SEL" ]]; then
         collect_bot_token richard optional || RICHARD_SKIPPED=1
     else
         collect_bot_token richard
     fi
-    prompt_or_env TG_USER_ID        NEUROOTDEL_TG_USER_ID \
+    # A re-run with a role selection (roles added later, #2068 decision 2): a doctor's token kept on this server is his
+    # token for this run too; enable_services and his second engine read RICHARD_BOT_TOKEN, an empty one would leave
+    # the doctor "without token" (not enabled, out of the mode switch).
+    if [[ -n "$TEAM_ROLES_SEL" && -z "$RICHARD_BOT_TOKEN" && "$RICHARD_SKIPPED" != 1 ]]; then
+        RICHARD_BOT_TOKEN="$(_bot_existing_token richard)"
+    fi
+    prompt_or_env TG_USER_ID       NEUROOTDEL_TG_USER_ID \
         "Ваш Telegram numeric user ID (from @userinfobot)" \
         "$saved_id"
 
     SUPERVISOR_TG_ID="$(env_value SUPERVISOR_TG_ID)"
 
     if [[ "$STAGE" == intensive ]]; then
-        collect_coder_input
-        collect_auditor_input
+        if role_selected coder; then collect_coder_input; fi
+        if role_selected auditor; then collect_auditor_input; fi
+        if role_selected lead; then collect_lead_input; fi
     else
-        log "Workshop stage: Coder and Auditor are not asked (intensive: sudo bash install.sh --stage intensive)."
+        log "Workshop stage: Coder, Auditor and Lead are not asked (intensive: sudo bash install.sh --stage intensive)."
     fi
 
     if [[ -n "$TG_USER_ID" && ! "$TG_USER_ID" =~ ^[0-9]+$ ]]; then
@@ -1400,6 +1857,25 @@ _auditor_bot_clash() {
 # collect_auditor_input -- the Auditor bot token (its own bot), required at the intensive stage.
 collect_auditor_input() {
     collect_bot_token auditor
+}
+
+# collect_lead_input -- the Руководитель (lead) bot token (fifth bot, TEAM = 5 agents), required at the intensive stage.
+# A server that already ran the intensive stage before the lead existed (guard.conf INSTALL_STAGE=intensive, or
+# --update), without a lead token in this run's env or on the server and without a tty to ask: the lead is skipped
+# with a warning, the update / re-run of the other four goes on (nobody is there to create the fifth bot).
+# Codex team r6 H-R6-6: a lead an earlier run installed whose token is gone is not "no lead": no skip line here,
+# install_lead keeps the role in the TEAM as incomplete (the mode switch refuses, rc 4) and says how to fix it.
+collect_lead_input() {
+    if is_noninteractive && [[ -z "$(env_value LEAD_BOT_TOKEN)" && -z "$(_bot_existing_token lead)" ]] \
+            && [[ "${UPDATE_MODE:-0}" == 1 || "$(_stage_recorded)" == intensive ]]; then
+        if lead_was_installed; then
+            warn "Lead (Руководитель) is installed on this server, but its bot token is gone ($(lead_hermes_home)/.env) and there is no tty to ask: the Lead stays NOT ready (see below)."
+            return 0
+        fi
+        collect_bot_token lead optional || true
+        return 0
+    fi
+    collect_bot_token lead
 }
 
 # =============================================================================
@@ -1509,7 +1985,25 @@ checkout_plugin() {
     [[ "$(as_agent git -C "$root" rev-parse HEAD)" == "$pin" ]] || die "Plugin HEAD is not the pinned commit."
 }
 
+# _install_channel_shared -- what the other channel roles (Coder, the Lead's and Richard's Claude engines) need from
+# install_jarvis when Jarvis is not a chosen role: the shared dirs and the channel start / confirm scripts.
+_install_channel_shared() {
+    install -d -m 0755 -o "$AGENT_USER" -g "$AGENT_USER" \
+        "${AGENT_HOME}/.claude-lab" \
+        "${AGENT_HOME}/.claude-lab/shared" \
+        "${AGENT_HOME}/.claude-lab/shared/state"
+    install -d -m 0755 -o root -g root "$(dirname "$CHANNEL_CONFIRM_BIN")"
+    install -m 0755 -o root -g root "${TEMPLATES_DIR}/channel-confirm.sh" "$CHANNEL_CONFIRM_BIN"
+    install -m 0755 -o root -g root "${TEMPLATES_DIR}/channel-start.sh" "$CHANNEL_START_BIN"
+    ok "Jarvis not installed (not a chosen role: ${TEAM_ROLES_SEL}); shared channel scripts in $(dirname "$CHANNEL_CONFIRM_BIN")."
+}
+
 install_jarvis() {
+    if ! role_selected jarvis; then
+        step 6 "Jarvis is not among the chosen roles: shared channel files only"
+        _install_channel_shared
+        return 0
+    fi
     step 6 "Installing Jarvis (Telegram channel plugin, systemd: ${JARVIS_UNIT})"
 
     local wsroot="${AGENT_HOME}/.claude-lab/jarvis/.claude"
@@ -1569,6 +2063,7 @@ install_jarvis() {
     unit_tmp=$(mktemp)
     TMPFILES+=("$unit_tmp")
     render_jarvis_unit "$unit_tmp" "$plugin_dir" "$env_file"
+    _first_engine_unit_token "$unit_tmp" || die "Could not name the Claude token file in ${JARVIS_UNIT}.service."
     install -m 0644 -o root -g root "$unit_tmp" "/etc/systemd/system/${JARVIS_UNIT}.service"
 
     fix_owner "${AGENT_HOME}/.claude-lab"
@@ -1578,6 +2073,7 @@ install_jarvis() {
 # coder_wanted -- true when this run got a Coder token or this server already has one
 # in the Coder channel.env (a re-run without answers keeps an installed Coder).
 coder_wanted() {
+    role_selected coder || return 1
     [[ -n "$CODER_BOT_TOKEN" ]] || _env_has_value "${CODER_ENV_DIR}/channel.env" TELEGRAM_BOT_TOKEN
 }
 
@@ -1647,6 +2143,7 @@ install_coder() {
         CONFIRM_SCRIPT "$CHANNEL_CONFIRM_BIN" \
         START_SCRIPT   "$CHANNEL_START_BIN" \
         MODEL          "$AGENT_MODEL"
+    _first_engine_unit_token "$unit_tmp" || die "Could not name the Claude token file in ${CODER_UNIT}.service."
     install -m 0644 -o root -g root "$unit_tmp" "/etc/systemd/system/${CODER_UNIT}.service"
 
     fix_owner "${AGENT_HOME}/.claude-lab/coder"
@@ -1669,6 +2166,7 @@ _auditor_env_token() {
 }
 
 auditor_wanted() {
+    role_selected auditor || return 1
     [[ -n "$AUDITOR_BOT_TOKEN" || -n "$(_auditor_env_token)" ]]
 }
 
@@ -1730,7 +2228,9 @@ _auditor_soul() {
         USER_NAME   "${OPERATOR_NAME:-владелец}" \
         TIMEZONE    "${OPERATOR_TIMEZONE:-Europe/Moscow}" \
         AGENT_NAME  "$MAIN_AGENT_NAME" \
-        DOCTOR_NAME "$DOCTOR_NAME"
+        DOCTOR_NAME "$DOCTOR_NAME" \
+        MAIN_HANDOFF "$(_doctor_main_agent handoff)" \
+        MAIN_SKILLS  "$(_doctor_main_agent skills)"
     chmod 0644 "$tmp"
     if as_agent test -L "$soul"; then
         warn "${soul} is a symlink -- Auditor role not written."
@@ -1781,9 +2281,10 @@ if token:
     put("TELEGRAM_BOT_TOKEN", token, True)
 if owner:
     put("TELEGRAM_ALLOWED_USERS", owner, False)
-put("API_SERVER_KEY", secrets.token_hex(32), False)
-put("API_SERVER_HOST", "127.0.0.1", True)
-put("API_SERVER_PORT", port, False)
+if port:   # empty port = no api_server (the second engines of other roles: 8642 is the Auditor's bridge)
+    put("API_SERVER_KEY", secrets.token_hex(32), False)
+    put("API_SERVER_HOST", "127.0.0.1", True)
+    put("API_SERVER_PORT", port, False)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".env.")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1814,7 +2315,9 @@ _auditor_config() {
     cur=$(_hermes config get model.provider 2>/dev/null || true)
     if [[ "$cur" != *openai-codex* ]]; then
         _hermes config set model.provider openai-codex >/dev/null || warn "hermes config set model.provider failed."
-        model="${model:-$AUDITOR_MODEL_DEFAULT}"
+        model="${model:-$GPT_MODEL_DEFAULT}"
+    elif [[ -z "$model" ]] && _gpt_old_default "$(_hermes config get model.default 2>/dev/null || true)"; then
+        model=$GPT_MODEL_DEFAULT
     fi
     if [[ -n "$model" ]]; then
         _hermes config set model.default "$model" >/dev/null || warn "hermes config set model.default failed."
@@ -1864,6 +2367,7 @@ install_auditor() {
         done
     done
     _auditor_config
+    _hermes_role_extras auditor "$hh"
 
     unit_tmp=$(mktemp)
     TMPFILES+=("$unit_tmp")
@@ -1901,6 +2405,1432 @@ PATH=/usr/local/bin:/usr/bin:/bin
 CRON
 )"
 }
+
+# =============================================================================
+# РУКОВОДИТЕЛЬ (LEAD): its own bot, Hermes on GPT by default (Vladimir 15.12: TEAM = 5 agents)
+# =============================================================================
+# Receives a task from the owner, gives the Marketer (the main agent) content and promotion, the Programmer (Coder)
+# the technical part, the Doctor diagnostics, the Auditor the independent check, and hands the owner one combined
+# result after the Auditor confirmed it (templates/lead-SOUL.md). Asked at the intensive stage like Coder and Auditor.
+# Default engine GPT: hermes-lead (Hermes home ~/.hermes-lead, the lead's bot in its .env, plugins factcheck /
+# secretguard), enabled here; its Claude engine claude-lead is the second engine (install_second_engines).
+
+lead_hermes_home() { printf '%s/.%s' "$AGENT_HOME" "$LEAD_UNIT"; }   # ~/.hermes-lead
+
+# _lead_env_token -- TELEGRAM_BOT_TOKEN kept in ~/.hermes-lead/.env, read BY the agent user (its home, no symlink).
+_lead_env_token() {
+    as_agent bash -c '[[ -f "$1" && ! -L "$1" ]] && sed -n "s/^[[:space:]]*TELEGRAM_BOT_TOKEN=//p" -- "$1"' _ "$(lead_hermes_home)/.env" 2>/dev/null \
+        | tail -n 1 | tr -d '"'"'"'[:space:]'
+}
+
+# lead_wanted -- this run got a lead token or the server already has one (a re-run keeps an installed lead)
+lead_wanted() {
+    role_selected lead || return 1
+    [[ -n "$LEAD_BOT_TOKEN" || -n "$(_lead_env_token)" ]]
+}
+
+# lead_was_installed -- an earlier run installed the lead on this server, whatever happened to its token since (Codex
+# team r6 H-R6-6): one of its two unit files, or its Hermes home with the role text or the .env (read BY the agent
+# user). None of them = a server that never had a lead, or one whose lead was removed as documented (units and
+# ~/.hermes-lead gone; a stale ready stamp / not-ready marker of claude-lead alone does not count).
+# _lead_lost_token_text -- what a lead with a lost token means here and how to bring it back: on a TEAM install the
+# role is incomplete and blocks the mode switch (fixed by an --update with the token); elsewhere there is no switch
+# and no --update, the intensive stage is run again with the token
+_lead_lost_token_text() {
+    if dual_engine_wanted; then
+        printf 'the Lead is NOT ready (incomplete) and the mode switch refuses (rc 4) until the token is back: sudo NEUROOTDEL_LEAD_BOT_TOKEN=<token> bash install.sh --update'
+    else
+        printf 'the Lead is NOT ready until the token is back: sudo NEUROOTDEL_LEAD_BOT_TOKEN=<token> bash install.sh --stage intensive'
+    fi
+}
+lead_was_installed() {
+    local u
+    for u in "/etc/systemd/system/${LEAD_UNIT}.service" "/etc/systemd/system/${LEAD_CLAUDE_UNIT}.service"; do
+        [[ -e "$u" || -L "$u" ]] && return 0
+    done
+    as_agent bash -c '[[ -e "$1/SOUL.md" || -L "$1/SOUL.md" || -e "$1/.env" || -L "$1/.env" ]]' _ "$(lead_hermes_home)" 2>/dev/null
+}
+
+# install_lead -- the Руководитель on its default engine: Hermes (pinned, shared with the Auditor), role SOUL.md from
+# templates/lead-SOUL.md, .env with the lead's bot and the owner (no api_server: 8642 is the Auditor's bridge),
+# plugins, config (provider openai-codex, a GPT model), unit hermes-lead. Without a bot token it is skipped cleanly.
+# The ChatGPT login is the owner's step (final notes). Everything in the agent's home is written BY the agent user.
+install_lead() {
+    if ! lead_wanted; then
+        if lead_was_installed; then
+            # Codex team r6 H-R6-6: an existing lead lost its token: still a role of the TEAM, ends incomplete
+            # (install_second_engines names it, the TEAM-preparation state stays, the switch refuses with rc 4)
+            LEAD_PRESENT=1; LEAD_ENGINE_OK=0
+            warn "Lead (Руководитель) is installed on this server, but its bot token is gone ($(lead_hermes_home)/.env): $(_lead_lost_token_text)"
+            return 0
+        fi
+        log "Lead (Руководитель) skipped: intensive stage, its own bot (sudo bash install.sh --stage intensive)."
+        return 0
+    fi
+    if _bot_clash lead "${LEAD_BOT_TOKEN:-$(_lead_env_token)}"; then
+        die "Lead bot is the same bot as another agent -- give the Lead (Руководитель) its own bot (@BotFather) and re-run."
+    fi
+    step 12 "Installing Lead (Руководитель, Hermes on GPT, systemd: ${LEAD_UNIT})"
+    local hh tmp unit_tmp p f rc=0
+    hh=$(lead_hermes_home)
+    _install_hermes_engine
+    as_agent mkdir -p "$hh" "${hh}/plugins" || die "Could not create ${hh} as ${AGENT_USER}."
+    as_agent chmod 0700 "$hh" || true
+    [[ -f "$(_role_soul_template lead)" ]] || die "Template $(_role_soul_template lead) missing -- the installer copy is incomplete."
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    _role_soul_render lead "$tmp"
+    _hermes_soul_addons lead "$hh" "$tmp"
+    chmod 0644 "$tmp"
+    _role_file_write "${hh}/SOUL.md" "$tmp" 600 || die "Could not write the Lead role ${hh}/SOUL.md."
+    # the token on stdin, never argv; an empty one keeps the token already in the file
+    as_agent python3 -c "$_AUDITOR_ENV_PY" "${hh}/.env" "$TG_USER_ID" "" <<<"$LEAD_BOT_TOKEN" || rc=$?
+    [[ $rc -eq 3 ]] && warn "${hh}/.env is a symlink -- not written."
+    [[ $rc -eq 0 ]] || die "Could not write ${hh}/.env."
+    for p in "${ROLE_GPT_PLUGINS_REQUIRED[@]}"; do
+        for f in "${HERMES_PLUGIN_FILES[@]}"; do
+            [[ -s "${TEMPLATES_DIR}/hermes-plugins/${p}/${f}" ]] \
+                || die "Template ${TEMPLATES_DIR}/hermes-plugins/${p}/${f} missing -- the installer copy is incomplete."
+        done
+    done
+    for p in "${ROLE_GPT_PLUGINS[@]}"; do
+        as_agent mkdir -p "${hh}/plugins/${p}" || die "Could not create ${hh}/plugins/${p}."
+        for f in "${TEMPLATES_DIR}/hermes-plugins/${p}"/*; do
+            [[ -f "$f" ]] || continue
+            _agent_write "$f" "${hh}/plugins/${p}/$(basename "$f")" 644 \
+                || die "Could not write Lead plugin file ${hh}/plugins/${p}/$(basename "$f")."
+        done
+    done
+    SE_MISSING=(); SE_DEGRADED=(); SE_PLUGIN_SKIP=" "
+    LEAD_ENGINE_OK=1
+    _role_hermes_config "$hh" || { warn "hermes config of ${hh} not set (model.provider / model.default)."; LEAD_ENGINE_OK=0; }
+    if (( ${#SE_MISSING[@]} )); then
+        # a required plugin (secretguard, the outbound secret barrier) is not on: hermes-lead is not enabled
+        warn "Lead: ${SE_MISSING[*]} -- ${LEAD_UNIT} is not enabled until that is fixed (re-run the installer)."
+        LEAD_ENGINE_OK=0
+    fi
+    SE_MISSING=(); SE_DEGRADED=()
+    _hermes_role_extras lead "$hh"
+    unit_tmp=$(mktemp)
+    TMPFILES+=("$unit_tmp")
+    render_template "${TEMPLATES_DIR}/${LEAD_UNIT}.service" "$unit_tmp" \
+        USER "$AGENT_USER" HOME "$AGENT_HOME" HERMES_HOME "$hh" HERMES_BIN "$(auditor_hermes_bin)"
+    install -m 0644 -o root -g root "$unit_tmp" "/etc/systemd/system/${LEAD_UNIT}.service"
+    LEAD_INSTALLED=1
+    ok "Lead (Руководитель) installed: ${hh} (role SOUL.md, plugins ${ROLE_GPT_PLUGINS[*]}), unit ${LEAD_UNIT}"
+}
+
+# =============================================================================
+# TEAM INSTALL: BOTH ENGINES FOR EVERY ENABLED ROLE (#2068, lib/agent-mode-switch.sh)
+# =============================================================================
+# The team switch moves every enabled role between its Claude and its GPT engine and refuses (rc 4) while one of a
+# role's two unit files is missing. A TEAM install therefore also writes each enabled role's SECOND engine. It is
+# never enabled or started here (the switch does that; enable_services leaves it alone):
+#   main agent  channel-jarvis + hermes-gpt      Hermes home ~/.hermes-gpt,     role templates/gpt-only-SOUL.md
+#   Coder       channel-coder  + hermes-coder    Hermes home ~/.hermes-coder,   role templates/coder-CLAUDE.md
+#   Richard     claude-richard + hermes-richard  Hermes home ~/.hermes-richard, role templates/richard-DOCTOR.md
+#   Auditor     hermes-auditor + claude-auditor  Claude channel on its own config dir ~/.claude-auditor, role
+#               templates/auditor-SOUL.md, the kernel read-only restrictions of hermes-auditor (copied from its drop-in)
+#   Lead        hermes-lead    + claude-lead     Claude channel on the owner's shared ~/.claude (its hooks), role
+#               templates/lead-SOUL.md (Руководитель: GPT is its default engine, Claude the second); the role is
+#               complete only with its primary engine fit to run too (Codex team r6 H-R6-5, _lead_primary_check)
+# Each role's bot token is read from that role's existing secret source (the file its primary engine reads).
+# Fail closed: a second engine's unit file is written only when every input of it is there (token, templates, the
+# owner's login in that engine's home, the engine itself). Anything missing = no unit file for it (so the switch
+# keeps refusing; a stale one from an earlier run is removed unless it runs), the role and the missing input are
+# named in the output, in the final notes and in INSTALL_STATE_ROOT/dual-engine.status; the rest of the install goes on.
+readonly SECOND_ENGINE_ROLES=(jarvis coder richard auditor lead)
+DUAL_ENGINE_LINES=()      # one status line per role (status file, final notes)
+DUAL_ENGINE_LOGINS=()     # the owner's login commands still to run
+HERMES_ENGINE_OK=0
+SE_MISSING=()
+SE_PLUGIN_SKIP=" "        # optional Hermes plugins without a template in this role (not enabled)
+SE_DEGRADED=()            # optional parts that did not come up (the role is still complete; named in the status)
+SE_UNBLOCKED=()           # not-ready engines nothing could block the switch for (no marker, unit kept): install stops
+_plugin_required() { local q; for q in "${ROLE_GPT_PLUGINS_REQUIRED[@]}"; do [[ "$q" == "$1" ]] && return 0; done; return 1; }
+
+# dual_engine_wanted -- this run is a TEAM install: the default profile on a «Агент за вечер» server whose end state
+# needs TEAM or more (azv_final_need: --tariff, intensive stage, Coder or Auditor). A plain course install has no
+# receipt, so the switch could never run there: nothing is added.
+dual_engine_wanted() {
+    [[ "${PROFILE:-default}" == default ]] || return 1
+    azv_server || return 1
+    case "$(azv_final_need)" in TEAM|AGENCY) return 0 ;; esac
+    return 1
+}
+
+second_engine_unit() {
+    case "$1" in
+        jarvis) printf '%s' "$MAIN_GPT_UNIT" ;;
+        coder) printf '%s' "$CODER_GPT_UNIT" ;;
+        richard) printf '%s' "$RICHARD_GPT_UNIT" ;;
+        auditor) printf '%s' "$AUDITOR_CLAUDE_UNIT" ;;
+        lead) printf '%s' "$LEAD_CLAUDE_UNIT" ;;
+    esac
+}
+# role_hermes_home <role> -- ~/.hermes-gpt, ~/.hermes-coder, ~/.hermes-richard (~/.hermes is the Auditor's)
+role_hermes_home() { printf '%s/.%s' "$AGENT_HOME" "$(second_engine_unit "$1")"; }
+auditor_claude_dir() { printf '%s/.claude-auditor' "$AGENT_HOME"; }
+# role_claude_dir <role> -- the Claude config dir of a role whose Claude engine is its second: the Auditor's own
+# ~/.claude-auditor (read-only engine, own login); the lead uses the shared ~/.claude like Jarvis and Coder, so the
+# user-level hooks of setup_agent_hooks (block-dangerous, protect-files, owner gate ...) and the owner's one Claude
+# login apply to it too (review of r6: an own config dir would run it without those hooks)
+role_claude_dir() {
+    case "$1" in
+        auditor) auditor_claude_dir ;;
+        *) printf '%s/.claude' "$AGENT_HOME" ;;
+    esac
+}
+
+# _second_engine_role_on <role> -- the role is enabled in this install, so the switch moves it: the main agent
+# always; Coder and Auditor when installed by this run; Richard when he has a token (enable_services enables him
+# only then; installed without one he is skipped by the switch too).
+_second_engine_role_on() {
+    case "$1" in
+        jarvis) role_selected jarvis ;;
+        coder) [[ "$CODER_INSTALLED" == 1 ]] ;;
+        richard) [[ "$RICHARD_SKIPPED" != 1 && -n "$RICHARD_BOT_TOKEN" ]] ;;
+        auditor) [[ "$AUDITOR_INSTALLED" == 1 ]] ;;
+        # the lead: installed by this run, or installed before and its token lost (H-R6-6: incomplete, not skipped)
+        lead) [[ "$LEAD_INSTALLED" == 1 || "$LEAD_PRESENT" == 1 ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+# _role_token_src <role> -- the one place the role's bot token lives (what its primary engine reads)
+_role_token_src() {
+    case "$1" in
+        jarvis) printf '%s/channel.env' "$JARVIS_ENV_DIR" ;;
+        coder) printf '%s/channel.env' "$CODER_ENV_DIR" ;;
+        richard) printf '%s/.env' "$RICHARD_HOME" ;;
+        auditor) printf '%s/.env' "$(auditor_hermes_home)" ;;
+        lead) printf '%s/.env' "$(lead_hermes_home)" ;;
+    esac
+}
+# _role_token <role> -- that token, for the caller to pass on stdin (never argv, never printed). The channel.env
+# files are root's (root:agent 0640 in a root dir); Richard's .env and ~/.hermes/.env lie in dirs the agent owns:
+# read BY the agent user, a symlink there is not followed.
+_role_token() {
+    local f
+    f=$(_role_token_src "$1")
+    case "$1" in
+        jarvis|coder) _env_token "$f" ;;
+        *) as_agent bash -c '[[ -f "$1" && ! -L "$1" ]] && sed -n "s/^[[:space:]]*TELEGRAM_BOT_TOKEN=//p" -- "$1"' _ "$f" 2>/dev/null \
+               | tail -n 1 | tr -d '"'"'"'[:space:]' ;;
+    esac
+}
+
+# _role_token_check <role> <token> -- rc 0 = a token of the bot format; else the missing input is recorded (the
+# source is the agent's to edit: a malformed value must never reach _write_channel_env, which dies on it).
+_role_token_check() {
+    if [[ -z "$2" ]]; then
+        SE_MISSING+=("bot token (TELEGRAM_BOT_TOKEN in $(_role_token_src "$1"))")
+        return 1
+    fi
+    if ! validate_tg_token "$2"; then
+        SE_MISSING+=("bot token (TELEGRAM_BOT_TOKEN in $(_role_token_src "$1") is not in the bot token format)")
+        return 1
+    fi
+}
+
+# _hermes_at <hermes_home> <args...> -- the pinned Hermes CLI as the agent user, on that home.
+_hermes_at() {
+    local hh=$1
+    shift
+    as_agent env HERMES_HOME="$hh" "$(auditor_hermes_bin)" "$@"
+}
+# _hermes_logged_in_at <hermes_home> -- the owner's ChatGPT (openai-codex) login is in that home's credential pool:
+# auth.json is exactly ONE JSON document (jq -s: with several documents plain `jq -e` would let the last one decide,
+# Codex team r4 M-R4-1), an object, and the pool holds at least one entry (an object) with an access_token or
+# refresh_token string that has a non-blank character (Codex team r3 M2: an entry with only an id, an empty or blank
+# token or a broken file is no login).
+# Read BY the agent user; jq prints nothing (rc only), so no secret reaches the output.
+_hermes_logged_in_at() {
+    as_agent jq -e -s '
+        def tok: type == "string" and test("\\S");
+        length == 1 and (.[0] | type == "object"
+            and (.credential_pool | type) == "object"
+            and ((.credential_pool["openai-codex"] // []) | type) == "array"
+            and ([(.credential_pool["openai-codex"] // [])[]
+                  | select(type == "object")
+                  | select((.access_token | tok) or (.refresh_token | tok))] | length > 0))' \
+        "$1/auth.json" >/dev/null 2>&1
+}
+# _claude_logged_in_at <claude_config_dir> -- a usable Claude login there: .credentials.json is exactly ONE JSON
+# document, an object with claudeAiOauth.accessToken and claudeAiOauth.refreshToken strings that have a non-blank
+# character (the format Claude Code writes; the refresh token is what keeps the login alive, see agents-guard.py
+# cred_has_refresh). Codex team r3 M2 / r4 M-R4-1: `{}`, a broken file, several documents or a missing / blank token
+# is no login. Read BY the agent user, rc only.
+_claude_logged_in_at() {
+    as_agent jq -e -s '
+        def tok: type == "string" and test("\\S");
+        length == 1 and (.[0] | type == "object" and (.claudeAiOauth | type) == "object"
+            and (.claudeAiOauth.accessToken | tok) and (.claudeAiOauth.refreshToken | tok))' \
+        "$1/.credentials.json" >/dev/null 2>&1
+}
+# claude_token_env_file -- the role's closed env file with a long-lived Claude token (CLAUDE_CODE_OAUTH_TOKEN=...,
+# made by `claude setup-token`): the other accepted Claude login (#2068). The unit only names it
+# (Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE=); channel-start.sh, running AS the role, checks and reads it at every
+# start. Never EnvironmentFile=: systemd reads that as root, so a role could point it at a root-only file (Codex r1).
+claude_token_env_file() { printf '%s/.secrets/claude-oauth.env' "$AGENT_HOME"; }
+# The check of that file, run BY the agent user (argv: path, uid of the role user). rc 0 only when: its dir is a real
+# dir (no symlink), owned by the role user or root, not group- or world-writable; the file is opened without
+# following a symlink, is a regular file owned by the role user with mode 600 or stricter (no x, nothing for
+# group / other); and the LAST CLAUDE_CODE_OAUTH_TOKEN= assignment (systemd: the last one wins) has a non-blank value
+# once one pair of quotes is removed. Prints nothing: the value never leaves this process.
+_CLAUDE_TOKEN_ENV_PY=$(cat <<'PY'
+import os, re, stat, sys
+path, uid = sys.argv[1], int(sys.argv[2])
+try:
+    ds = os.lstat(os.path.dirname(path))
+    if not stat.S_ISDIR(ds.st_mode) or ds.st_uid not in (uid, 0) or ds.st_mode & 0o022:
+        sys.exit(1)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as fh:
+    st = os.fstat(fh.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o177:
+        sys.exit(1)
+    data = fh.read(1 << 16)
+try:
+    text = data.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+val = None
+for line in text.splitlines():
+    m = re.match(r"\s*CLAUDE_CODE_OAUTH_TOKEN\s*=(.*)$", line)
+    if m:
+        val = m.group(1).strip()
+if val and len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+    val = val[1:-1]
+sys.exit(0 if val is not None and re.search(r"\S", val) else 1)
+PY
+)
+# _claude_token_env_ok [file] -- rc 0 = a usable token login in the role's closed env file (see above). Read BY the
+# agent user (isolated mode: no module from its home dir is imported), rc only; an unknown role user = no login.
+_claude_token_env_ok() {
+    local uid
+    uid=$(id -u "$AGENT_USER" 2>/dev/null) && [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+    as_agent python3 -I -c "$_CLAUDE_TOKEN_ENV_PY" "${1:-$(claude_token_env_file)}" "$uid" >/dev/null 2>&1
+}
+# _unit_add_envfile <unit file> <env file> -- names the token file for channel-start.sh: one
+# Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE=<file> line right after the unit's first EnvironmentFile= (the channel.env).
+# The file itself is read by the role at start, never by systemd as root. rc 1 when the line is not in the result.
+_unit_add_envfile() {
+    local u=$1 ef=$2 t
+    t=$(mktemp) || return 1
+    TMPFILES+=("$t")
+    EF="$ef" awk '{ print } !done && /^EnvironmentFile=/ { print "Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE=" ENVIRON["EF"]; done = 1 }' "$u" >"$t" \
+        && cat -- "$t" >"$u" && grep -qxF -- "Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE=${ef}" "$u"
+}
+# _first_engine_creds -- the shared Claude login file of the FIRST Claude engines (Jarvis, Coder, Richard).
+_first_engine_creds() { printf '%s/.claude/.credentials.json' "$AGENT_HOME"; }
+# _first_engine_login_ok -- the first Claude engines can log in: the shared .credentials.json is there, else the role's
+# closed token file passes _claude_token_env_ok (#2068 defect C). rc only; the token value is never read here.
+_first_engine_login_ok() { [[ -f "$(_first_engine_creds)" ]] || _claude_token_env_ok; }
+# _first_engine_unit_token <rendered unit file> -- a first-engine unit: when there is no .credentials.json but the
+# token file is usable, name it (Environment=NEUROOTDEL_CLAUDE_TOKEN_FILE= via _unit_add_envfile, never
+# EnvironmentFile=; channel-start.sh / richard_launch.py read it as the role). Otherwise the unit stays as it was.
+# rc 1 = the line was due and is not in the unit.
+_first_engine_unit_token() {
+    [[ -f "$(_first_engine_creds)" ]] && return 0
+    _claude_token_env_ok || return 0
+    _unit_add_envfile "$1" "$(claude_token_env_file)"
+}
+# _team_gpt_start -- #2068 H1: a TEAM install with a role selection (--roles) on a server with no Claude login at all:
+# neither a usable shared ~/.claude/.credentials.json (_claude_logged_in_at) nor the closed token file
+# (_claude_token_env_ok). The first client's case (ChatGPT only, no Claude subscription). Then the team starts in GPT
+# mode: enable_services enables every chosen role's GPT engine instead of its Claude one and records mode gpt, and a
+# missing Claude login of a role whose second engine is Claude (lead, auditor) does not keep that engine from being
+# installed and stamped ready (installed, not required: agent-mode-switch.sh refuses `mode claude` until a login is
+# there). Without a selection, or with a Claude login, nothing changes. rc only.
+_team_gpt_start() {
+    [[ -n "$TEAM_ROLES_SEL" ]] || return 1
+    dual_engine_wanted || return 1
+    ! _claude_logged_in_at "$(role_claude_dir lead)" && ! _claude_token_env_ok
+}
+_hermes_login_cmd() {
+    printf "sudo -u %s -H bash -lc 'HERMES_HOME=%s %s auth add openai-codex --type oauth --no-browser'" \
+        "$AGENT_USER" "$1" "$(auditor_hermes_bin)"
+}
+_claude_login_cmd() {   # [claude config dir] (default: the Auditor's)
+    printf "sudo -u %s -H bash -lc 'CLAUDE_CONFIG_DIR=%s claude auth login'" "$AGENT_USER" "${1:-$(auditor_claude_dir)}"
+}
+
+_role_soul_template() {
+    case "$1" in
+        jarvis) printf '%s/gpt-only-SOUL.md' "$TEMPLATES_DIR" ;;
+        coder) printf '%s/coder-CLAUDE.md' "$TEMPLATES_DIR" ;;
+        richard) printf '%s/richard-DOCTOR.md' "$TEMPLATES_DIR" ;;
+        auditor) printf '%s/auditor-SOUL.md' "$TEMPLATES_DIR" ;;
+        lead) printf '%s/lead-SOUL.md' "$TEMPLATES_DIR" ;;
+    esac
+}
+# _role_soul_render <role> <dst> -- the role's own text, filled exactly as for its primary engine
+_role_soul_render() {
+    case "$1" in
+        jarvis) render_template "$(_role_soul_template jarvis)" "$2" \
+                    USER_NAME "${OPERATOR_NAME:-владелец}" TIMEZONE "${OPERATOR_TIMEZONE:-Europe/Moscow}" ;;
+        coder) render_template "$(_role_soul_template coder)" "$2" \
+                    USER_NAME "$OPERATOR_NAME" LANGUAGE "$OPERATOR_LANGUAGE" TIMEZONE "$OPERATOR_TIMEZONE" \
+                    USER "$AGENT_USER" CONFIG_ROOT "$CONFIG_ROOT" AGENT_NAME "$MAIN_AGENT_NAME" DOCTOR_NAME "$DOCTOR_NAME" ;;
+        richard) render_doctor_role "$2" ;;
+        auditor|lead) render_template "$(_role_soul_template "$1")" "$2" \
+                    USER_NAME "${OPERATOR_NAME:-владелец}" TIMEZONE "${OPERATOR_TIMEZONE:-Europe/Moscow}" \
+                    AGENT_NAME "$MAIN_AGENT_NAME" DOCTOR_NAME "$DOCTOR_NAME" \
+                    MAIN_HANDOFF "$(_doctor_main_agent handoff)" MAIN_SKILLS "$(_doctor_main_agent skills)"
+                [[ "$1" != lead ]] || _role_set_filter "$2" ;;
+    esac
+}
+
+# _role_on_here <role> -- the role is part of THIS install (#2068 G4): chosen (role_selected) and, for the Coder and
+# the Auditor, installed by this run (CODER_INSTALLED / AUDITOR_INSTALLED: install_lead runs after both). Jarvis is
+# installed whenever chosen; the doctor is in every build.
+_role_on_here() {
+    role_selected "$1" || return 1
+    case "$1" in
+        coder) [[ "${CODER_INSTALLED:-0}" == 1 ]] ;;
+        auditor) [[ "${AUDITOR_INSTALLED:-0}" == 1 ]] ;;
+        *) return 0 ;;
+    esac
+}
+
+# _role_set_filter <file> -- the role set of THIS install in a rendered role text (#2068 G4, templates/lead-SOUL.md):
+# a line starting with {{?cond}} stays (without the marker) only when cond holds; cond = term[+term...], a term is
+# jarvis | coder | auditor | exec (an executor: jarvis or coder), "!" before a term negates it.
+_role_set_filter() {
+    local on="" r
+    for r in jarvis coder auditor; do _role_on_here "$r" && on+="${r},"; done
+    [[ ",${on}" == *,jarvis,* || ",${on}" == *,coder,* ]] && on+="exec,"
+    python3 - "$1" "$on" <<'PY'
+import re, sys, pathlib
+path, on = pathlib.Path(sys.argv[1]), set(filter(None, sys.argv[2].split(",")))
+mark = re.compile(r"^\{\{\?([!a-z+]+)\}\}")
+out = []
+for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+    m = mark.match(line)
+    if m:
+        terms = m.group(1).split("+")
+        if not all((t[1:] not in on) if t.startswith("!") else (t in on) for t in terms):
+            continue
+        line = line[m.end():]
+    out.append(line)
+path.write_text("".join(out), encoding="utf-8")
+PY
+}
+
+# =============================================================================
+# GPT PATH PARITY (#2068 G2, G3, G6, G7): what our live Claude agents have, in every Hermes role home
+# =============================================================================
+# _hermes_role_extras <role> <hermes home> -- run for every Hermes role the installer writes (install_lead,
+# _second_engine_hermes, install_auditor), BY the agent user, after its SOUL.md and config:
+#   G6  AGENTS.md (the team rules, compressed; owner edits kept like SOUL.md) and handoff.md / decisions.md (seeded
+#       once, never overwritten: the agent keeps them); not for the read-only Auditor;
+#   G3  the main agent (lead; jarvis when it is the main role): skill meta/onboarding and ~/business (700);
+#   G7  plugin continuity (a new session starts from handoff.md), copied and enabled; optional, degrades; not for
+#       the Auditor;
+#   G2  skills by role (lib/hermes-skills-archive.py: first pass now if the engine already seeded its skills, else
+#       the hourly cron <user>-hermes-skills does it), the role written to .neurootdel-role for that cron.
+# Nothing here blocks the role: a part that fails is named in a warning.
+HERMES_SKILLS_CRON_DONE=0
+_hermes_wants_onboarding() {
+    case "$1" in
+        lead) return 0 ;;
+        jarvis) [[ "$(_team_main_role)" == jarvis ]] ;;
+        *) return 1 ;;
+    esac
+}
+_hermes_soul_addons() {   # <role> <hermes home> <rendered SOUL.md>: the Hermes-only sections appended
+    local role=$1 hh=$2 out=$3 t
+    t=$(mktemp); TMPFILES+=("$t")
+    render_template "${TEMPLATES_DIR}/hermes-soul-rules.md" "$t" HERMES_HOME "$hh" LIB "$GUARD_LIB_DIR" ROLE "$role"
+    cat "$t" >>"$out"
+    if _hermes_wants_onboarding "$role"; then
+        cat "${TEMPLATES_DIR}/hermes-soul-onboarding.md" >>"$out"
+    fi
+}
+_hermes_role_extras() {
+    local role=$1 hh=$2 t f p
+    t=$(mktemp); TMPFILES+=("$t")
+    printf '%s\n' "$role" >"$t"
+    _agent_write "$t" "${hh}/.neurootdel-role" 644 || warn "${hh}/.neurootdel-role not written: its skills are not sorted by role."
+    # G6 (not the Auditor: it checks and never writes, its plugin readonly refuses file writes; its memory is kept
+    # by its own session reset and nightly flush, hermes-auditor-reset.sh)
+    if [[ "$role" != auditor ]]; then
+        render_template "${TEMPLATES_DIR}/hermes-AGENTS.md" "$t" HERMES_HOME "$hh"
+        _role_file_write "${hh}/AGENTS.md" "$t" 644 || warn "${hh}/AGENTS.md (team rules) not written."
+        for f in handoff decisions; do
+            _agent_write "${TEMPLATES_DIR}/hermes-${f}.md" "${hh}/${f}.md" 600 1 || warn "${hh}/${f}.md not written."
+        done
+    fi
+    # G3
+    if _hermes_wants_onboarding "$role"; then
+        if as_agent mkdir -p "${hh}/skills/meta/onboarding/references"; then
+            _role_file_write "${hh}/skills/meta/onboarding/SKILL.md" "${TEMPLATES_DIR}/hermes-skills/onboarding/SKILL.md" 644 \
+                || warn "${hh}/skills/meta/onboarding/SKILL.md not written: no onboarding for ${role}."
+            # the brief bank of the Claude skill (skills/onboarding), kept byte-identical in templates/ for the SOLO GPT build
+            _role_file_write "${hh}/skills/meta/onboarding/references/brief-bank.md" \
+                "${TEMPLATES_DIR}/hermes-skills/onboarding/references/brief-bank.md" 644 \
+                || warn "${hh}/skills/meta/onboarding/references/brief-bank.md not written: onboarding of ${role} has no brief bank."
+        else
+            warn "${hh}/skills/meta/onboarding not created: no onboarding for ${role}."
+        fi
+        SE_TREE_ERR=""
+        _agent_mkdirs 0700 "${AGENT_HOME}/business" || warn "${AGENT_HOME}/business not created (${SE_TREE_ERR})."
+    fi
+    # G7 (not the Auditor, as G6)
+    p=continuity
+    if [[ "$role" != auditor ]] && as_agent mkdir -p "${hh}/plugins/${p}"; then
+        for f in "${TEMPLATES_DIR}/hermes-plugins/${p}"/*; do
+            [[ -f "$f" ]] || continue
+            _agent_write "$f" "${hh}/plugins/${p}/$(basename "$f")" 644 || warn "${hh}/plugins/${p}/$(basename "$f") not written."
+        done
+        _hermes_at "$hh" plugins enable "$p" --no-allow-tool-override >/dev/null 2>&1 \
+            || warn "Plugin ${p} not enabled in ${hh} (a new session will not start from handoff.md) -- run: sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=${hh} $(auditor_hermes_bin) plugins enable ${p}'"
+    fi
+    # G2
+    as_agent python3 -I - --home "$hh" --role "$role" <"${INSTALLER_ROOT}/lib/hermes-skills-archive.py" >/dev/null \
+        || warn "Skills of ${hh} not sorted by role now (the hourly cron tries again)."
+    if (( ! HERMES_SKILLS_CRON_DONE )); then
+        install_hermes_skills_cron && HERMES_SKILLS_CRON_DONE=1 \
+            || warn "Cron ${AGENT_USER}-hermes-skills not written: skills seeded after the install stay active."
+    fi
+}
+
+# install_hermes_skills_cron -- hourly, as the agent user: the first archive pass of every Hermes role home (the
+# engine seeds its bundled skills at the first gateway start, after the install). A home already sorted is a no-op.
+install_hermes_skills_cron() {
+    _install_cron_file "${AGENT_USER}-hermes-skills" "$(cat <<CRON
+# ${INSTALL_TAG} v${INSTALLER_VERSION}: skills by role in every Hermes home (hermes-skills-archive.py, #2068 G2):
+# the first pass after the engine seeded its skills; later runs only refresh the index skill. Quiet.
+# Log: <hermes home>/skills-archive/archive.log ; remove this file to stop.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+23 * * * * ${AGENT_USER} /usr/bin/python3 -I ${GUARD_LIB_DIR}/hermes-skills-archive.py --scan ${AGENT_HOME} >/dev/null 2>&1
+CRON
+)"
+}
+
+# _role_file_write <dst> <rendered> [mode] -- a role file of a second engine, BY the agent user. The installer keeps
+# the text it wrote last as <dst>.installed: unchanged since then = replaced by the new text; edited by the owner =
+# kept, the new text goes beside it as <dst>.new-install; a file the installer never wrote (an engine default) =
+# kept once as <dst>.bak-install and replaced. A symlink = nothing written, rc 1.
+_role_file_write() {
+    local dst=$1 src=$2 mode=${3:-600}
+    if as_agent test -L "$dst" || as_agent test -L "${dst}.installed"; then
+        warn "${dst} is a symlink -- role not written."
+        return 1
+    fi
+    if as_agent test -e "$dst"; then
+        if as_agent cmp -s - "$dst" <"$src"; then
+            _agent_write "$src" "${dst}.installed" "$mode"
+            return
+        fi
+        if as_agent test -e "${dst}.installed"; then
+            if ! as_agent cmp -s -- "${dst}.installed" "$dst"; then
+                _agent_write "$src" "${dst}.new-install" "$mode" || return 1
+                warn "${dst} kept as you edited it; the installer's version is in ${dst}.new-install."
+                return 0
+            fi
+        else
+            as_agent cp -p --no-clobber -- "$dst" "${dst}.bak-install" || return 1
+        fi
+    fi
+    _agent_write "$src" "$dst" "$mode" && _agent_write "$src" "${dst}.installed" "$mode"
+}
+
+# _gpt_old_default <output of `hermes config get model.default`> -- it names a default of an earlier installer
+# (GPT_MODEL_OLD_DEFAULTS) as a whole word. rc only.
+_gpt_old_default() {
+    local w o
+    for w in ${1//[=:\"\'\`,]/ }; do
+        for o in "${GPT_MODEL_OLD_DEFAULTS[@]}"; do [[ "$w" == "$o" ]] && return 0; done
+    done
+    return 1
+}
+
+# _role_hermes_config <hermes_home> -- provider openai-codex, a GPT model (NEUROOTDEL_GPT_MODEL or the default, set
+# on the first install or when given; one the owner picked later stays), no interim messages, plugins on.
+# Codex team r3 M3: a required plugin (ROLE_GPT_PLUGINS_REQUIRED: secretguard, the outbound secret barrier) that
+# cannot be enabled goes into SE_MISSING (role incomplete); the others (factcheck: a quality aid that checks numbers
+# in replies, no security barrier) may degrade: named in SE_DEGRADED, the status line and a warning.
+_role_hermes_config() {
+    local hh=$1 model cur p
+    model="$(env_value GPT_MODEL)"
+    if [[ -n "$model" && ! "$model" =~ ^gpt-[0-9][A-Za-z0-9._-]{0,48}$ ]]; then
+        warn "NEUROOTDEL_GPT_MODEL '${model}' is not a GPT model id (gpt-*) -- not used."
+        model=""
+    fi
+    cur=$(_hermes_at "$hh" config get model.provider 2>/dev/null || true)
+    if [[ "$cur" != *openai-codex* ]]; then
+        _hermes_at "$hh" config set model.provider openai-codex >/dev/null || return 1
+        model="${model:-$GPT_MODEL_DEFAULT}"
+    elif [[ -z "$model" ]] && _gpt_old_default "$(_hermes_at "$hh" config get model.default 2>/dev/null || true)"; then
+        model=$GPT_MODEL_DEFAULT   # G1: a default an earlier installer set moves to today's
+    fi
+    if [[ -n "$model" ]]; then
+        _hermes_at "$hh" config set model.default "$model" >/dev/null || return 1
+    fi
+    _hermes_at "$hh" config set display.platforms.telegram.interim_assistant_messages false >/dev/null \
+        || warn "hermes config set display.platforms.telegram.interim_assistant_messages failed in ${hh}."
+    for p in "${ROLE_GPT_PLUGINS[@]}"; do
+        [[ "$SE_PLUGIN_SKIP" != *" ${p} "* ]] || continue   # its template is missing (already named, degraded)
+        _hermes_at "$hh" plugins enable "$p" --no-allow-tool-override >/dev/null 2>&1 && continue
+        if _plugin_required "$p"; then
+            SE_MISSING+=("plugin ${p} enabled in ${hh} (hermes plugins enable ${p} failed)")
+        else
+            SE_DEGRADED+=("plugin ${p} not enabled")
+            warn "Plugin ${p} not enabled in ${hh} (the engine runs without it) -- run: sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=${hh} $(auditor_hermes_bin) plugins enable ${p}'"
+        fi
+    done
+}
+
+# _second_engine_hermes <role> -- the GPT engine of jarvis / coder / richard: its own Hermes home (SOUL.md from the
+# role's template, .env with the role's bot token and the owner, plugins, config) and, only when nothing is missing,
+# its unit. Missing inputs go into SE_MISSING; the home is still prepared as far as it can be (the owner logs in there).
+_second_engine_hermes() {
+    local role=$1 unit hh tpl soul_tpl tok p f tmp rc tbad
+    unit=$(second_engine_unit "$role")
+    hh=$(role_hermes_home "$role")
+    tpl="${TEMPLATES_DIR}/${unit}.service"
+    soul_tpl=$(_role_soul_template "$role")
+    [[ -f "$tpl" ]] || SE_MISSING+=("template ${tpl}")
+    [[ -f "$soul_tpl" ]] || SE_MISSING+=("template ${soul_tpl}")
+    tok=$(_role_token "$role") || tok=""   # an absent or unreadable source = no token (errexit-safe)
+    _role_token_check "$role" "$tok" || tok=""
+    if [[ "$HERMES_ENGINE_OK" != 1 ]]; then
+        SE_MISSING+=("Hermes engine ($(auditor_hermes_bin))")
+        return 0
+    fi
+    if ! as_agent mkdir -p "$hh" "${hh}/plugins"; then
+        SE_MISSING+=("Hermes home ${hh} (cannot create)")
+        return 0
+    fi
+    as_agent chmod 0700 "$hh" || true
+    if [[ -f "$soul_tpl" ]]; then
+        tmp=$(mktemp)
+        TMPFILES+=("$tmp")
+        _role_soul_render "$role" "$tmp"
+        _hermes_soul_addons "$role" "$hh" "$tmp"
+        chmod 0644 "$tmp"
+        _role_file_write "${hh}/SOUL.md" "$tmp" 600 || SE_MISSING+=("role file ${hh}/SOUL.md (not written)")
+    fi
+    # the token on stdin, never argv; no api_server (empty port): the Auditor's bridge owns 8642
+    rc=0
+    as_agent python3 -c "$_AUDITOR_ENV_PY" "${hh}/.env" "$TG_USER_ID" "" <<<"$tok" || rc=$?
+    [[ $rc -eq 3 ]] && warn "${hh}/.env is a symlink -- not written."
+    [[ $rc -eq 0 ]] || SE_MISSING+=("${hh}/.env (not written)")
+    SE_PLUGIN_SKIP=" "
+    for p in "${ROLE_GPT_PLUGINS[@]}"; do
+        # Codex team r3 M3: the template must carry the plugin's files (an empty dir passed before); a required
+        # plugin without them = incomplete, another one degrades (not copied, not enabled, named)
+        tbad=""
+        for f in "${HERMES_PLUGIN_FILES[@]}"; do
+            [[ -f "${TEMPLATES_DIR}/hermes-plugins/${p}/${f}" && -s "${TEMPLATES_DIR}/hermes-plugins/${p}/${f}" ]] \
+                || tbad+="${TEMPLATES_DIR}/hermes-plugins/${p}/${f} "
+        done
+        if [[ -n "$tbad" ]]; then
+            if _plugin_required "$p"; then
+                SE_MISSING+=("template ${tbad% }")
+            else
+                SE_DEGRADED+=("plugin ${p} template missing")
+                SE_PLUGIN_SKIP+="${p} "
+                warn "Plugin ${p}: template files missing (${tbad% }) -- ${hh} runs without it."
+            fi
+            continue
+        fi
+        as_agent mkdir -p "${hh}/plugins/${p}" || { SE_MISSING+=("plugin dir ${hh}/plugins/${p}"); continue; }
+        for f in "${TEMPLATES_DIR}/hermes-plugins/${p}"/*; do
+            [[ -f "$f" ]] || continue
+            _agent_write "$f" "${hh}/plugins/${p}/$(basename "$f")" 644 \
+                || SE_MISSING+=("plugin file ${hh}/plugins/${p}/$(basename "$f")")
+        done
+    done
+    _role_hermes_config "$hh" || SE_MISSING+=("Hermes config ${hh}/config.yaml (model.provider / model.default not set)")
+    _hermes_role_extras "$role" "$hh"
+    _hermes_logged_in_at "$hh" || {
+        SE_MISSING+=("ChatGPT login (openai-codex in ${hh}/auth.json)")
+        DUAL_ENGINE_LOGINS+=("${role}: $(_hermes_login_cmd "$hh")")
+    }
+    (( ${#SE_MISSING[@]} == 0 )) || return 0
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    render_template "$tpl" "$tmp" USER "$AGENT_USER" HOME "$AGENT_HOME" HERMES_HOME "$hh" HERMES_BIN "$(auditor_hermes_bin)"
+    _se_tag_unit "$tmp" || { SE_MISSING+=("unit file ${unit}.service (ready-stamp tag not written)"); return 0; }
+    install -m 0644 -o root -g root "$tmp" "/etc/systemd/system/${unit}.service" \
+        || SE_MISSING+=("unit file ${unit}.service (not written)")
+}
+
+# _agent_mkdirs <mode> <dir>... -- dirs inside AGENT_HOME, created and chmod-ed BY the agent user (Codex team r3 C1:
+# root never creates, re-owns or chmods anything along a path the agent controls, so a link planted there reaches
+# only what the agent itself may touch). Every component below AGENT_HOME must be a real dir: a symlink, a non-dir
+# or a failed mkdir / chmod = rc 1, the path and the reason in SE_TREE_ERR. <mode> goes on each named dir.
+SE_TREE_ERR=""
+_agent_mkdirs() {
+    local mode=$1 d p c
+    local -a comps
+    shift
+    for d in "$@"; do
+        if [[ "$d" != "$AGENT_HOME"/* || "${d}/" == */../* || "${d}/" == */./* ]]; then
+            SE_TREE_ERR="$d (not a plain path inside ${AGENT_HOME})"
+            return 1
+        fi
+        p=$AGENT_HOME
+        IFS=/ read -r -a comps <<<"${d#"$AGENT_HOME"/}"
+        for c in "${comps[@]}"; do
+            [[ -n "$c" ]] || continue
+            p+="/$c"
+            if as_agent test -L "$p"; then SE_TREE_ERR="$p (a symlink)"; return 1; fi
+            if ! as_agent test -d "$p"; then
+                if as_agent test -e "$p" || ! as_agent mkdir -- "$p"; then
+                    SE_TREE_ERR="$p (not a dir and cannot be created by ${AGENT_USER})"
+                    return 1
+                fi
+            fi
+        done
+        as_agent chmod "$mode" -- "$d" || { SE_TREE_ERR="$d (chmod ${mode} by ${AGENT_USER} failed)"; return 1; }
+    done
+}
+
+# _agent_edit <file> <mode> <fn> [args...] -- runs `<fn> <copy> [args...]` on a root-private copy of a file in the
+# agent's tree (read BY the agent user; no file = no copy) and writes the result back BY the agent user
+# (_agent_write: never through a symlink). Codex team r3 C1: root itself neither reads nor writes there. Mode: the
+# existing file's, else <mode>. A symlink or something other than a regular file = left as it is, rc 1; else the rc
+# of <fn> (an unchanged copy is not written back).
+_agent_edit() {
+    local file=$1 mode=$2 fn=$3 dir w rc=0 m
+    shift 3
+    if as_agent test -L "$file" || { as_agent test -e "$file" && ! as_agent test -f "$file"; }; then
+        warn "${file} is a symlink or not a regular file -- left as it is."
+        return 1
+    fi
+    # Codex team r4 M-R4-2: this runs under `|| SE_MISSING+=(...)`, where set -e does not stop it: a failed or empty
+    # mktemp would turn every path below into one under / (written by root); each step is checked instead
+    dir=$(mktemp -d) || { warn "No temp dir for ${file} -- left as it is."; return 1; }
+    [[ -n "$dir" && "$dir" == /* && -d "$dir" && ! -L "$dir" ]] || { warn "No temp dir for ${file} -- left as it is."; return 1; }
+    TMPDIRS+=("$dir")
+    w="${dir}/$(basename "$file")"
+    if as_agent test -e "$file"; then
+        as_agent cat -- "$file" >"${dir}/.orig" || { warn "${file} unreadable -- left as it is."; return 1; }
+        cp -- "${dir}/.orig" "$w" || { warn "No working copy of ${file} -- left as it is."; return 1; }
+        m=$(as_agent stat -c %a -- "$file" 2>/dev/null) && [[ "$m" =~ ^[0-7]{3,4}$ ]] && mode=$m
+    fi
+    "$fn" "$w" "$@" || rc=$?
+    (( rc == 0 )) || return "$rc"
+    [[ -f "$w" ]] || return 0
+    if [[ -f "${dir}/.orig" ]] && cmp -s -- "${dir}/.orig" "$w"; then return 0; fi
+    # the helper's backup of the first change (<file>.bak-install) goes beside the file too, never over an older one
+    if [[ -f "${w}.bak-install" ]]; then
+        _agent_write "${w}.bak-install" "${file}.bak-install" "$mode" 1 || true
+    fi
+    _agent_write "$w" "$file" "$mode"
+}
+
+# _unit_confirmed_off <unit> -- systemd CONFIRMS the unit neither runs nor starts at boot: ActiveState inactive /
+# failed and (LoadState not-found, or loaded with UnitFileState disabled), whether or not its file is here (a loaded
+# unit keeps running after its file went). `systemctl show` must answer (rc 0); an answer without LoadState is read
+# from the plain queries, strictly (is-active inactive / failed, is-enabled disabled / not-found; an empty answer is
+# no confirmation). Anything else (no answer, an error, enabled, running, masked, static, ...) = rc 1.
+# Codex team r3 H1 / M1. UNIT_STATE_TXT = what systemd said, for the message.
+UNIT_STATE_TXT=""
+_unit_confirmed_off() {
+    local u=$1 out ls as fs en act
+    UNIT_STATE_TXT="no answer from systemctl"
+    out=$(systemctl show --property=LoadState,ActiveState,UnitFileState "$u" 2>/dev/null) || return 1
+    ls=$(sed -n 's/^LoadState=//p' <<<"$out" | head -n 1)
+    as=$(sed -n 's/^ActiveState=//p' <<<"$out" | head -n 1)
+    fs=$(sed -n 's/^UnitFileState=//p' <<<"$out" | head -n 1)
+    if [[ -n "$ls" ]]; then
+        UNIT_STATE_TXT=$(printf 'LoadState=%s ActiveState=%s UnitFileState=%s' "$ls" "${as:-?}" "${fs:-?}" | tr -cd 'A-Za-z0-9=._ -' | head -c 160)
+        [[ "$as" == inactive || "$as" == failed ]] || return 1
+        [[ ( "$ls" == not-found && ( -z "$fs" || "$fs" == disabled ) ) || ( "$ls" == loaded && "$fs" == disabled ) ]]
+        return
+    fi
+    en=$(systemctl is-enabled "$u" 2>/dev/null || true); en=${en%%$'\n'*}
+    act=$(systemctl is-active "$u" 2>/dev/null || true); act=${act%%$'\n'*}
+    UNIT_STATE_TXT=$(printf 'is-enabled=%s is-active=%s' "${en:-none}" "${act:-none}" | tr -cd 'A-Za-z0-9=._ -' | head -c 160)
+    [[ "$act" == inactive || "$act" == failed ]] || return 1
+    [[ "$en" == disabled || "$en" == not-found ]]
+}
+
+# Not-ready markers (Codex team r3 H3): <dir of the mode file>/engine-not-ready/<unit>, root's (dir 0755, file 0644;
+# role, unit and what is missing, never a secret). Set before a role's second engine is prepared, removed only once
+# that engine is complete; lib/agent-mode-switch.sh refuses (rc 4) while a marker of any engine of its team is there,
+# whether or not the unit file was kept (a running engine keeps its unit).
+_engine_marker_dir() { printf '%s/engine-not-ready' "$(dirname -- "${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}")"; }
+_engine_mark_not_ready() {   # <unit> <text>
+    local d tmp
+    d=$(_engine_marker_dir)
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    printf '%s\n' "$2" >"$tmp"
+    install -d -m 0755 -o root -g root "$(dirname -- "$d")" "$d" 2>/dev/null \
+        && install -m 0644 -o root -g root "$tmp" "${d}/${1}" 2>/dev/null
+}
+# cleared = gone afterwards (a failed rm, or one that left the name there, is rc 1)
+_engine_clear_not_ready() {
+    local f
+    f="$(_engine_marker_dir)/${1}"
+    rm -f -- "$f" 2>/dev/null || true
+    [[ ! -e "$f" && ! -L "$f" ]]
+}
+# Ready stamps (Codex team r4 H-R4-2: a positive confirmation the switch checks, so a marker that cannot be written
+# does not leave a switchable pair): <dir of the mode file>/engine-ready/<unit>, root's (0644, the status line, no
+# secret), written only once a role's second engine is complete, removed before it is prepared again. Every second
+# engine unit this installer writes carries SE_READY_TAG as its first line; lib/agent-mode-switch.sh refuses (rc 4)
+# a tagged unit without its stamp. A unit without the tag (written before the stamp existed) keeps the marker-only
+# rule there, and install_second_engines stops the install when such a unit stays while its marker cannot be written.
+readonly SE_READY_TAG='# neurootdel-ready-stamp: required'
+_engine_ready_dir() { printf '%s/engine-ready' "$(dirname -- "${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}")"; }
+_engine_stamp_ready() {   # <unit> <text>
+    local d tmp
+    d=$(_engine_ready_dir)
+    tmp=$(mktemp) || return 1
+    TMPFILES+=("$tmp")
+    printf '%s\n' "$2" >"$tmp" || return 1
+    install -d -m 0755 -o root -g root "$(dirname -- "$d")" "$d" 2>/dev/null \
+        && install -m 0644 -o root -g root "$tmp" "${d}/${1}" 2>/dev/null
+}
+_engine_unstamp_ready() {   # <unit>; rc 1 = the stamp may still be there
+    local f
+    f="$(_engine_ready_dir)/${1}"
+    rm -f -- "$f" 2>/dev/null || true
+    [[ ! -e "$f" && ! -L "$f" ]]
+}
+# _se_tag_unit <rendered unit> -- SE_READY_TAG as its first line (see above)
+_se_tag_unit() {
+    local f=$1 t
+    t=$(mktemp) || return 1
+    TMPFILES+=("$t")
+    { printf '%s\n' "$SE_READY_TAG" && cat -- "$f"; } >"$t" && cat -- "$t" >"$f" \
+        && [[ "$(head -n 1 -- "$f")" == "$SE_READY_TAG" ]]
+}
+# _se_switch_unblocked <unit> -- rc 0 when nothing would stop the switch from taking this engine although it is not
+# ready: its unit file is still here and either carries no tag (only a marker could block it) or its stamp may
+# still be there. Only asked when the marker could not be written.
+_se_switch_unblocked() {
+    local f="/etc/systemd/system/${1}.service"
+    [[ -e "$f" || -L "$f" ]] || return 1
+    if [[ -f "$f" ]] && grep -qxF -- "$SE_READY_TAG" "$f" 2>/dev/null; then
+        [[ -e "$(_engine_ready_dir)/${1}" || -L "$(_engine_ready_dir)/${1}" ]]
+        return
+    fi
+    return 0
+}
+# _se_migrate_tag <unit> -- Codex team r5 H-R5-1 (migration): a second-engine unit an older installer wrote (no
+# SE_READY_TAG, so the switch only knew the marker for it) gets the tag in place before its role is prepared. Its
+# stamp is gone by then (removed just before, or never written), so from here on the switch needs this run to stamp
+# it complete. Only a regular file is touched; the rest of its text stays as it is (a running unit keeps its config,
+# the tag is a comment). rc 0 = tagged (or nothing to do), rc 1 = an untagged unit is still there.
+_se_migrate_tag() {
+    local f="/etc/systemd/system/${1}.service" tmp
+    [[ -e "$f" || -L "$f" ]] || return 0
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    grep -qxF -- "$SE_READY_TAG" "$f" 2>/dev/null && return 0
+    tmp=$(mktemp) || return 1
+    TMPFILES+=("$tmp")
+    cat -- "$f" >"$tmp" && _se_tag_unit "$tmp" && install -m 0644 -o root -g root "$tmp" "$f" \
+        && grep -qxF -- "$SE_READY_TAG" "$f" 2>/dev/null
+}
+
+# TEAM-preparation state (Codex team r5 H-R5-1): <dir of the mode file>/team-preparing, root's (0644): a line
+# state=<preparing|incomplete|rollback> and one unit=<u> line per second engine it covers (no secret). Written BEFORE
+# any engine of the run is changed and removed only when every enabled role ended complete and the status file is
+# written, so a run that is killed, dies or ends incomplete leaves it; lib/agent-mode-switch.sh refuses (rc 4, the
+# units named) while it is there. Written atomically (a temp file in the same dir, renamed).
+_team_prep_file() { printf '%s/team-preparing' "$(dirname -- "${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}")"; }
+_team_prep_set() {   # <state> <unit>...
+    local f d tmp st=$1 u
+    shift
+    f=$(_team_prep_file)
+    d=$(dirname -- "$f")
+    tmp=$(mktemp) || return 1
+    TMPFILES+=("$tmp")
+    { printf 'state=%s\n' "$st" && for u in "$@"; do printf 'unit=%s\n' "$u"; done; } >"$tmp" || return 1
+    [[ ! -L "$f" && ( ! -e "$f" || -f "$f" ) ]] || return 1
+    install -d -m 0755 -o root -g root "$d" 2>/dev/null \
+        && install -m 0644 -o root -g root "$tmp" "${f}.new" 2>/dev/null \
+        && mv -f -- "${f}.new" "$f" 2>/dev/null \
+        && [[ -f "$f" ]] && cmp -s -- "$tmp" "$f"
+}
+_team_prep_clear() {   # rc 1 = it may still be there
+    local f
+    f=$(_team_prep_file)
+    rm -f -- "$f" "${f}.new" 2>/dev/null || true
+    [[ ! -e "$f" && ! -L "$f" ]]
+}
+# team_prep_begin -- Codex team r6 H-R6-1: main() calls it before the first engine of the team changes (before
+# install_jarvis: the primary engines, the shared Hermes, the lead's home and units all come after it). On a TEAM
+# install the TEAM-preparation state is written (every second engine named) or the installer stops here, before any
+# engine is touched. From here on install_second_engines only records success (TEAM_PREP_READY); team_prep_finish
+# removes the state.
+team_prep_begin() {
+    local r
+    local -a units=()
+    dual_engine_wanted || return 0
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do units+=("$(second_engine_unit "$r")"); done
+    _team_prep_set preparing "${units[@]}" \
+        || die "TEAM preparation state $(_team_prep_file) cannot be written: no engine of the team was changed. Fix that dir (root's, writable), then re-run the installer."
+    TEAM_PREP_HOLD=1
+    TEAM_PREP_READY=0
+}
+# team_prep_note -- the line a stop of the installer adds while the TEAM-preparation state holds the switch
+team_prep_note() {
+    (( TEAM_PREP_HOLD )) || return 0
+    printf ' The mode switch stays blocked (TEAM preparation state %s) until an installer run ends complete.' "$(_team_prep_file)"
+}
+# _role_primary_unit <role> -- the unit of the role's default engine (the one enable_services enables)
+_role_primary_unit() {
+    case "$1" in
+        jarvis) printf '%s' "$JARVIS_UNIT" ;;
+        coder) printf '%s' "$CODER_UNIT" ;;
+        richard) printf 'claude-richard' ;;
+        auditor) printf '%s' "$AUDITOR_UNIT" ;;
+        lead) printf '%s' "$LEAD_UNIT" ;;
+    esac
+}
+# _team_prep_roles_enabled -- Codex team r7 H-R7-1: lib/agent-mode-switch.sh (plan_team) puts into its team only the
+# roles with an engine unit installed AND enabled in systemd (the main agent always). So before the TEAM-preparation
+# state goes, every role this install enables (_second_engine_role_on) besides the main agent must have one of its two
+# units there and enabled (enabled / enabled-runtime) as the switch reads it; otherwise the switch would move the team
+# without that role. Not so (or no answer from systemd) = rc 1, TEAM_PREP_OFF = both units of each such role,
+# TEAM_PREP_OFF_TXT = what systemd said, per role.
+TEAM_PREP_OFF=()
+TEAM_PREP_OFF_TXT=""
+_team_prep_roles_enabled() {
+    local r u a on txt
+    local -a units
+    TEAM_PREP_OFF=(); TEAM_PREP_OFF_TXT=""
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do
+        [[ "$r" == jarvis ]] && continue
+        _second_engine_role_on "$r" || continue
+        units=("$(_role_primary_unit "$r")" "$(second_engine_unit "$r")")
+        on=0; txt=""
+        for u in "${units[@]}"; do
+            a=$(systemctl is-enabled "$u" 2>/dev/null || true); a=${a%%$'\n'*}
+            if [[ -f "/etc/systemd/system/${u}.service" && ( "$a" == enabled || "$a" == enabled-runtime ) ]]; then on=1; fi
+            txt+="${u}: $(printf '%s' "${a:-no answer}" | tr -cd 'A-Za-z0-9._ -' | head -c 40), "
+        done
+        if (( ! on )); then
+            TEAM_PREP_OFF+=("${units[@]}")
+            TEAM_PREP_OFF_TXT+="role ${r}: not enabled in systemd (${txt%, }); "
+        fi
+    done
+    (( ${#TEAM_PREP_OFF[@]} == 0 ))
+}
+# team_prep_finish -- main() after install_second_engines, setup_agent_hooks, install_team_refs AND enable_services
+# succeeded (Codex team r7 H-R7-1: a run killed before or inside enable_services leaves the state, so the switch never
+# sees a TEAM whose fifth role is prepared but not enabled yet): the TEAM-preparation state goes only when every second
+# engine and the lead's primary engine ended complete (TEAM_PREP_READY) and every role of this install is enabled in
+# systemd (_team_prep_roles_enabled); otherwise it stays (as install_second_engines left it, or rewritten
+# state=not-enabled naming the units of the roles that are not enabled).
+team_prep_finish() {
+    (( TEAM_PREP_HOLD )) || return 0
+    if (( TEAM_PREP_READY )) && ! _team_prep_roles_enabled; then
+        # a failed rewrite keeps the state written before (it never goes here)
+        _team_prep_set not-enabled "${TEAM_PREP_OFF[@]}" || true
+        warn "${TEAM_PREP_OFF_TXT%; }: the mode switch would move the team without it, so it stays blocked ($(_team_prep_file)); fix what enable_services said above, then re-run the installer."
+    elif (( TEAM_PREP_READY )); then
+        _team_prep_clear \
+            || warn "Could not remove $(_team_prep_file): the team is complete, but the mode switch stays blocked until it is gone (rm it as root, or re-run the installer)."
+    else
+        warn "TEAM preparation not complete: the mode switch stays blocked ($(_team_prep_file)); fix what is named above, then re-run the installer."
+    fi
+    TEAM_PREP_HOLD=0
+}
+# _lead_primary_check -- Codex team r6 H-R6-5: the switch starts hermes-lead on `mode gpt`, so the lead's role is
+# complete only when its primary engine is fit to run as well: install_lead ran in full (config and the required
+# plugin secretguard on: LEAD_ENGINE_OK) and the owner's ChatGPT login is in its Hermes home. Missing = SE_MISSING.
+_lead_primary_check() {
+    local hh
+    hh=$(lead_hermes_home)
+    if [[ "$LEAD_INSTALLED" != 1 ]]; then
+        SE_MISSING+=("primary engine ${LEAD_UNIT} (not installed by this run: its bot token is missing)")
+    elif [[ "$LEAD_ENGINE_OK" != 1 ]]; then
+        SE_MISSING+=("primary engine ${LEAD_UNIT} (its Hermes config or the required plugin secretguard is not on)")
+    fi
+    if ! _hermes_logged_in_at "$hh"; then
+        SE_MISSING+=("ChatGPT login of the primary engine ${LEAD_UNIT} (${hh}/auth.json)")
+        DUAL_ENGINE_LOGINS+=("lead: $(_hermes_login_cmd "$hh")")
+    fi
+}
+# _de_status_switch_file -- the ONE dual-engine.status lib/agent-mode-switch.sh reads (DE_STATUS): in the dir of the
+# licence dir the switch takes from guard.conf (AZV_LICENSE_DIR, written by install_guard: so --update-rollback run
+# without NEUROOTDEL_AZV_LICENSE_DIR still reads a moved one), this run's AZV_LICENSE_DIR while guard.conf has none,
+# with the switch's own rule for a licence dir it would not take (then /var/lib/neurootdel/license)
+_de_status_switch_file() {
+    local l=""
+    l=$(_guard_conf_get "${GUARD_LIB_DIR}/guard.conf" AZV_LICENSE_DIR 2>/dev/null) || l=""
+    [[ -n "$l" ]] || l="$AZV_LICENSE_DIR"
+    [[ "$l" =~ ^/[A-Za-z0-9._/-]+$ ]] || l=/var/lib/neurootdel/license
+    printf '%s/dual-engine.status' "$(dirname -- "$l")"
+}
+# _de_status_says_incomplete <unit> -- the stored status names that unit incomplete, read exactly as the switch reads
+# it (status_incomplete: that one file only; none = nothing stored; something there that is no regular readable file =
+# incomplete). Codex team r7 M-R7-1: r6 read every copy, so a stale "incomplete" in INSTALL_STATE_ROOT's copy made an
+# engine look refused that the switch takes; a disagreement of the copies is named on its own (_de_status_copies_note).
+_de_status_says_incomplete() {
+    local f
+    f=$(_de_status_switch_file)
+    [[ -e "$f" || -L "$f" ]] || return 1
+    [[ -f "$f" && ! -L "$f" && -r "$f" ]] || return 0
+    grep -qE "^role=[a-z]+ unit=${1} state=incomplete( |\$)" -- "$f" 2>/dev/null
+}
+# _de_status_copies_note -- Codex team r7 M-R7-1: when the licence dir is moved there are two copies; the installer
+# writes both alike, so a difference comes from outside (a rollback of older copies, a hand edit): said, with the one
+# the switch reads
+_de_status_copies_note() {
+    local a b
+    a="${INSTALL_STATE_ROOT}/dual-engine.status"
+    b=$(_de_status_switch_file)
+    [[ "$a" != "$b" ]] || return 0
+    [[ -e "$a" || -L "$a" || -e "$b" || -L "$b" ]] || return 0
+    cmp -s -- "$a" "$b" 2>/dev/null && return 0
+    warn "The copies of dual-engine.status differ: ${a} and ${b}; the mode switch reads only ${b}. Re-run the installer (sudo bash ${UPDATE_SCRIPT_PATH} --update) to write both again."
+}
+# _de_status_files -- every dual-engine.status install_second_engines writes (the update backup holds them all):
+# INSTALL_STATE_ROOT's, and the copy in the dir of the licence dir when NEUROOTDEL_AZV_LICENSE_DIR moved it (the one
+# lib/agent-mode-switch.sh reads)
+_de_status_files() {
+    local m
+    printf '%s\n' "${INSTALL_STATE_ROOT}/dual-engine.status"
+    m="$(dirname -- "$AZV_LICENSE_DIR")"
+    [[ "$m" == "$INSTALL_STATE_ROOT" ]] || printf '%s\n' "${m}/dual-engine.status"
+}
+
+# _auditor_mcp_config <plugin MCP config> <dst> -- Codex team r3 H2 / r4 H-R4-1: the Auditor's Claude engine gets
+# exactly ONE MCP server, the channel's, and <dst> is written from the installer's OWN template, never copied:
+#   {"mcpServers": {"dashi-channel": {"type": "stdio", "command": "<agent home>/.bun/bin/bun",
+#                                     "args": ["run", "--cwd", "<plugin dir>", ("--shell=bun",) "--silent", "start"]}}}
+# i.e. the plugin's own `start` script from its pinned checkout, the same bun the installer ran `bun install` with.
+# The plugin's config (read BY the agent user) must still say that is how the channel starts (the launch contract
+# of the supported plugin): one JSON object, mcpServers["dashi-channel"] an object with no keys but command / args /
+# type, type absent or "stdio", command exactly "bun" (or that absolute bun), args a non-empty array of strings,
+# either exactly ["./src/server.ts"] (the pinned plugin d846493; its `start` script runs the same file) or
+# each one of run / --cwd / --shell=bun / --silent / start / "." / "${CLAUDE_PLUGIN_ROOT}" / the plugin dir, every
+# --cwd followed by "." / "${CLAUDE_PLUGIN_ROOT}" / the plugin dir, the last one "start". Anything else (another
+# command, transport, script, env, ...) = rc 1: the role is incomplete, nothing is written. <dst> is root:agent 0640
+# in a root dir; the unit passes it with --strict-mcp-config --mcp-config, so no other MCP source counts (user /
+# project settings, .claude.json, claude.ai connectors, which the unit also switches off). Other servers in the
+# plugin's file are left out and named.
+_auditor_mcp_config() {
+    local src=$1 dst=$2 raw tmp extra pdir bun
+    pdir=$(dirname -- "$src")
+    bun="${AGENT_HOME}/.bun/bin/bun"
+    { as_agent test -f "$src" && ! as_agent test -L "$src"; } || return 1
+    as_agent test -x "$bun" || return 1
+    raw=$(as_agent cat -- "$src" 2>/dev/null) || return 1
+    tmp=$(mktemp) || return 1
+    TMPFILES+=("$tmp")
+    jq -e -s --arg dir "$pdir" --arg bun "$bun" '
+        def roots: [".", "${CLAUDE_PLUGIN_ROOT}", $dir];
+        def words: ["run", "--cwd", "--shell=bun", "--silent", "start"] + roots;
+        select(length == 1) | .[0]
+        | select(type == "object" and (.mcpServers | type) == "object")
+        | .mcpServers["dashi-channel"]
+        | select(type == "object")
+        | select((keys - ["command", "args", "type"]) == [])
+        | select((has("type") | not) or .type == "stdio")
+        | select(.command == "bun" or .command == $bun)
+        | select((.args | type) == "array" and (.args | length) > 0 and (.args | length) <= 8)
+        | select(
+            # the pinned plugin (d846493) launches its server directly; its `start` script is the same file
+            (.args == ["./src/server.ts"] or .args == ["src/server.ts"] or .args == [$dir + "/src/server.ts"])
+            or ((all(.args[]; type == "string" and (. as $a | any(words[]; . == $a))))
+                and .args[-1] == "start"
+                and (.args as $v | all(range(0; $v | length) | select($v[.] == "--cwd") | $v[. + 1];
+                                       . as $c | any(roots[]; . == $c)))))
+        | {mcpServers: {"dashi-channel": {type: "stdio", command: $bun,
+            args: (["run", "--cwd", $dir] + (if any(.args[]; . == "--shell=bun") then ["--shell=bun"] else [] end)
+                   + ["--silent", "start"])}}}' <<<"$raw" >"$tmp" 2>/dev/null || return 1
+    extra=$(jq -r '.mcpServers | keys - ["dashi-channel"] | join(", ")' <<<"$raw" 2>/dev/null | tr -cd 'A-Za-z0-9._, -' | head -c 200) || extra=""
+    [[ -z "$extra" ]] || warn "${src}: MCP servers other than dashi-channel are left out for the Auditor: ${extra}"
+    install -d -m 0755 -o root -g root "$(dirname -- "$(dirname -- "$dst")")" \
+        && install -d -m 0750 -o root -g "$AGENT_USER" "$(dirname -- "$dst")" \
+        && install -m 0640 -o root -g "$AGENT_USER" "$tmp" "$dst"
+}
+
+# _auditor_claude_dropin <dst> -- the read-only drop-in of claude-auditor: every hardening line of hermes-auditor's
+# drop-in (all [Service] settings but its own ReadWritePaths / ReadOnlyPaths) in place of @HARDENING@, then the paths
+# of the Claude engine's own state. rc 1 when the hardening lines cannot be taken over (never a looser drop-in).
+_auditor_claude_dropin() {
+    local dst=$1 hard tmp
+    hard=$(sed -n '/^\[Service\]/,$p' "${TEMPLATES_DIR}/hermes-auditor-readonly.conf" \
+        | grep -E '^[A-Za-z]+=' | grep -vE '^(ReadWritePaths|ReadOnlyPaths)=') || return 1
+    grep -qx 'ProtectHome=read-only' <<<"$hard" || return 1
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    render_template "${TEMPLATES_DIR}/${AUDITOR_CLAUDE_UNIT}-readonly.conf" "$tmp" \
+        HOME "$AGENT_HOME" CLAUDE_DIR "$(auditor_claude_dir)" \
+        STATE_DIR "${AGENT_HOME}/.claude-lab/shared/state/auditor/telegram"
+    grep -qx '@HARDENING@' "$tmp" || return 1
+    HARD="$hard" awk '$0 == "@HARDENING@" { print ENVIRON["HARD"]; next } { print }' "$tmp" >"$dst" || return 1
+    grep -qx 'ProtectHome=read-only' "$dst"
+}
+
+# _second_engine_claude <auditor|lead> -- the Claude engine of a role whose default engine is GPT: a channel like the
+# Coder's (own plugin checkout, channel.env with the role's bot from its Hermes .env, its own webhook port), the role's
+# text as CLAUDE.md, exactly one MCP server (the channel's, --strict-mcp-config). The Auditor: its OWN Claude config
+# dir (own login, write tools denied, the secret guard on outbound tools) and the kernel read-only drop-in of
+# hermes-auditor (unit + drop-in only when nothing is missing). The lead (Руководитель) coordinates and is not
+# read-only: the shared ~/.claude like Coder (its hooks and the owner's login), nothing written there.
+# Codex team r3 C1: everything inside the agent's home is made and written BY the agent user.
+_second_engine_claude() {
+    local role=$1 unit cdir ws plugin_root plugin_dir state_dir env_file mcp tok f tmp unit_tmp guard port label ro=0
+    local deny_filter token_env hint
+    unit=$(second_engine_unit "$role")
+    cdir=$(role_claude_dir "$role")
+    case "$role" in
+        auditor) port="$AUDITOR_WEBHOOK_PORT"; label=Auditor; ro=1 ;;
+        lead) port="$LEAD_WEBHOOK_PORT"; label=Lead ;;
+        *) SE_MISSING+=("Claude engine of role ${role} (not supported)"); return 0 ;;
+    esac
+    ws="${AGENT_HOME}/.claude-lab/${role}/.claude"
+    plugin_root="${ws}/dashi-plugin-claude-code"
+    plugin_dir="${plugin_root}/plugin"
+    state_dir="${AGENT_HOME}/.claude-lab/shared/state/${role}/telegram"
+    env_file="${CONFIG_ROOT}/${role}/channel.env"
+    mcp="${CONFIG_ROOT}/${role}/mcp-channel.json"
+    guard="${cdir}/hooks/secret-outbound-guard.py"
+    for f in "${TEMPLATES_DIR}/${unit}.service" "$(_role_soul_template "$role")" "${TEMPLATES_DIR}/secret-outbound-guard.py"; do
+        [[ -f "$f" ]] || SE_MISSING+=("template ${f}")
+    done
+    if (( ro )); then
+        for f in "${TEMPLATES_DIR}/${unit}-readonly.conf" "${TEMPLATES_DIR}/hermes-auditor-readonly.conf"; do
+            [[ -f "$f" ]] || SE_MISSING+=("template ${f}")
+        done
+    fi
+    tok=$(_role_token "$role") || tok=""
+    _role_token_check "$role" "$tok" || tok=""
+
+    # every path the drop-in makes read-only exists before the first start: systemd skips a missing "-" path and
+    # the engine could then create it (a CLAUDE.md, agents/ or skills/ of its own) inside its writable dir.
+    # Made BY the agent user; a link on any of these paths or a dir that cannot be made = incomplete, nothing more
+    # is written for this role (Codex team r3 C1)
+    SE_TREE_ERR=""
+    if ! { _agent_mkdirs 0755 "${AGENT_HOME}/.claude-lab" "${AGENT_HOME}/.claude-lab/${role}" "$ws" \
+                "${AGENT_HOME}/.claude-lab/shared" "${AGENT_HOME}/.claude-lab/shared/state" \
+            && _agent_mkdirs 0700 "${AGENT_HOME}/.claude-lab/shared/state/${role}" "$state_dir" \
+            && { (( ! ro )) || { _agent_mkdirs 0700 "$cdir" \
+                && _agent_mkdirs 0755 "${cdir}/hooks" "${cdir}/plugins" "${cdir}/skills" "${cdir}/agents" "${cdir}/commands"; }; }; }; then
+        SE_MISSING+=("${label} dir ${SE_TREE_ERR}")
+        return 0
+    fi
+    if (( ro )); then
+        printf '{}\n' | as_agent python3 -c "$_AGENT_FILE_PY" write "${cdir}/settings.local.json" 600 1 || [[ $? -eq 4 ]] \
+            || SE_MISSING+=("${cdir}/settings.local.json (not written)")
+        : | as_agent python3 -c "$_AGENT_FILE_PY" write "${cdir}/CLAUDE.md" 644 1 || [[ $? -eq 4 ]] \
+            || SE_MISSING+=("${cdir}/CLAUDE.md (not written)")
+    fi
+    # the channel plugin also reads <state dir>/.env (TELEGRAM_CONFIG_FILE etc.): it exists and is read-only too
+    : | as_agent python3 -c "$_AGENT_FILE_PY" write "${state_dir}/.env" 600 1 || [[ $? -eq 4 ]] \
+        || SE_MISSING+=("${state_dir}/.env (not written)")
+    _agent_edit "${state_dir}/config.json" 600 ensure_channel_config_defaults \
+        || SE_MISSING+=("channel config ${state_dir}/config.json (not written)")
+    if [[ -f "$(_role_soul_template "$role")" ]]; then
+        tmp=$(mktemp)
+        TMPFILES+=("$tmp")
+        _role_soul_render "$role" "$tmp"
+        chmod 0644 "$tmp"
+        _role_file_write "${ws}/CLAUDE.md" "$tmp" 644 || SE_MISSING+=("role file ${ws}/CLAUDE.md (not written)")
+    fi
+    # the checkout fetches over the network and dies on failure: in a subshell, a failure is a missing input
+    if ! ( checkout_plugin "$plugin_root" && [[ -f "${plugin_dir}/.mcp.json" ]] \
+            && as_agent env -C "$plugin_dir" "${AGENT_HOME}/.bun/bin/bun" install ); then
+        SE_MISSING+=("channel plugin ${plugin_dir} (checkout or bun install failed)")
+    elif ! _auditor_mcp_config "${plugin_dir}/.mcp.json" "$mcp"; then
+        SE_MISSING+=("channel MCP server dashi-channel in ${plugin_dir}/.mcp.json (not the supported launch: bun run ... start, stdio, no other keys; ${mcp} not written)")
+    fi
+    if [[ -n "$tok" ]]; then
+        _write_channel_env "$env_file" "$state_dir" "$ws" "$role" "$port" "$tok" "$TG_USER_ID" ""
+    fi
+    f="${cdir}/.claude.json"; (( ro )) || f="${AGENT_HOME}/.claude.json"   # the shared dir: ~/.claude.json, as Coder
+    _accept_trust_dialog "$f" "$plugin_root" "$plugin_dir" \
+        || warn "Could not mark ${plugin_root} as trusted in ${cdir}/.claude.json -- the ${label}'s Claude engine may stop on the trust prompt."
+    # first layer (tools), the kernel drop-in is the second: the Auditor checks and never edits; the lead only gets
+    # the one MCP server (it coordinates, its tools stay)
+    deny_filter='.permissions = (.permissions // {}) | .permissions.deny = (((.permissions.deny // []) + $deny) | unique)
+         | .enabledMcpjsonServers = ["dashi-channel"] | .enableAllProjectMcpServers = false'
+    if (( ro )); then
+        _agent_edit "${cdir}/settings.json" 644 merge_json_file "$deny_filter" \
+            --argjson deny '["Write","Edit","MultiEdit","NotebookEdit"]' \
+            || SE_MISSING+=("settings ${cdir}/settings.json (write tools not denied)")
+    fi
+    # the lead: the shared settings (and their hooks, secret guard included) belong to setup_agent_hooks, untouched here
+    if (( ro )) && [[ -f "${TEMPLATES_DIR}/secret-outbound-guard.py" ]]; then
+        # always written (atomically, BY the agent user): a symlink in its place is refused, never just compared
+        _agent_write "${TEMPLATES_DIR}/secret-outbound-guard.py" "$guard" 755 \
+            || SE_MISSING+=("secret guard ${guard} (not written: a symlink or not writable)")
+        _agent_edit "${cdir}/settings.json" 644 ensure_secret_guard_hook "$guard" "${TG_USER_ID:-}" \
+            || SE_MISSING+=("secret guard hook in ${cdir}/settings.json")
+    fi
+    # a Claude login: the config dir's .credentials.json, else the role's closed token file (then, and only then, the
+    # unit loads that file: EnvironmentFile=). Nothing is copied or made from either; the value never reaches this shell.
+    token_env=""
+    if ! _claude_logged_in_at "$cdir"; then
+        if _claude_token_env_ok; then
+            token_env=$(claude_token_env_file)
+        elif _team_gpt_start; then
+            # H1: the team starts in GPT mode; this engine is installed for a later `mode claude`, which refuses
+            # until the owner has logged in to Claude (the login is not required to finish the install)
+            SE_DEGRADED+=("Claude login not there yet (GPT mode: mode claude refuses until the owner logs in)")
+            if (( ro )); then
+                DUAL_ENGINE_LOGINS+=("${role}: $(_claude_login_cmd "$cdir")")
+            else
+                DUAL_ENGINE_LOGINS+=("${role}: sudo -u ${AGENT_USER} -H bash -lc 'claude auth login'")
+            fi
+        else
+            SE_MISSING+=("Claude login (${cdir}/.credentials.json: claudeAiOauth.accessToken and refreshToken)")
+            # the other way, as a shell comment (the line stays a command to copy)
+            hint="  # or CLAUDE_CODE_OAUTH_TOKEN=... in $(claude_token_env_file) (a regular file of ${AGENT_USER}, mode 600)"
+            if (( ro )); then
+                DUAL_ENGINE_LOGINS+=("${role}: $(_claude_login_cmd "$cdir")${hint}")
+            else
+                DUAL_ENGINE_LOGINS+=("${role}: sudo -u ${AGENT_USER} -H bash -lc 'claude auth login'${hint}")
+            fi
+        fi
+    fi
+    (( ${#SE_MISSING[@]} == 0 )) || return 0
+    unit_tmp=$(mktemp)
+    TMPFILES+=("$unit_tmp")
+    render_template "${TEMPLATES_DIR}/${unit}.service" "$unit_tmp" \
+        USER "$AGENT_USER" HOME "$AGENT_HOME" PLUGIN_DIR "$plugin_dir" ENV_FILE "$env_file" MCP_CONFIG "$mcp" \
+        CONFIRM_SCRIPT "$CHANNEL_CONFIRM_BIN" START_SCRIPT "$CHANNEL_START_BIN" MODEL "$AGENT_MODEL" CLAUDE_DIR "$cdir"
+    # Codex team r3 H2: never a unit that would load MCP servers beyond the verified channel config
+    if ! grep -qF -- "--strict-mcp-config --mcp-config ${mcp} " "$unit_tmp" \
+            || ! grep -qx 'Environment=ENABLE_CLAUDEAI_MCP_SERVERS=false' "$unit_tmp"; then
+        SE_MISSING+=("unit template ${TEMPLATES_DIR}/${unit}.service (no --strict-mcp-config --mcp-config / connectors not off)")
+        return 0
+    fi
+    if [[ -n "$token_env" ]] && ! _unit_add_envfile "$unit_tmp" "$token_env"; then
+        SE_MISSING+=("unit file ${unit}.service (NEUROOTDEL_CLAUDE_TOKEN_FILE=${token_env} not added)")
+        return 0
+    fi
+    _se_tag_unit "$unit_tmp" || { SE_MISSING+=("unit file ${unit}.service (ready-stamp tag not written)"); return 0; }
+    if (( ! ro )); then
+        install -m 0644 -o root -g root "$unit_tmp" "/etc/systemd/system/${unit}.service" \
+            || SE_MISSING+=("unit file ${unit}.service (not written)")
+        return 0
+    fi
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    if ! _auditor_claude_dropin "$tmp"; then
+        SE_MISSING+=("read-only drop-in (hardening of hermes-auditor-readonly.conf not taken over)")
+        return 0
+    fi
+    install -d -m 0755 -o root -g root "/etc/systemd/system/${unit}.service.d"
+    install -m 0644 -o root -g root "$tmp" "/etc/systemd/system/${unit}.service.d/10-readonly.conf" \
+        || { SE_MISSING+=("drop-in ${unit}.service.d/10-readonly.conf (not written)"); return 0; }
+    install -m 0644 -o root -g root "$unit_tmp" "/etc/systemd/system/${unit}.service" \
+        || SE_MISSING+=("unit file ${unit}.service (not written)")
+}
+
+# _second_engine_drop_stale <unit> -- an incomplete second engine leaves no unit file from an earlier run once systemd
+# CONFIRMS it disabled and stopped (_unit_confirmed_off, Codex team r3 M1): then its unit file goes and, of its
+# drop-ins, only the installer's own (claude-auditor.service.d/10-readonly.conf); the owner's drop-ins and the dir
+# holding them stay. A unit that runs, is enabled or whose state systemd cannot confirm keeps every file (warned).
+# Either way the not-ready marker (install_second_engines) keeps the switch refusing until the role is complete.
+_second_engine_drop_stale() {
+    local u=$1 f d
+    f="/etc/systemd/system/${u}.service"
+    d="/etc/systemd/system/${u}.service.d"
+    [[ -e "$f" || -L "$f" || -e "${d}/10-readonly.conf" ]] || return 0
+    if ! _unit_confirmed_off "$u"; then
+        warn "${u} is not confirmed disabled and stopped (${UNIT_STATE_TXT}): its unit is left although its inputs are incomplete; the mode switch stays blocked (not-ready marker) -- fix them and re-run the installer."
+        return 0
+    fi
+    if [[ -L "$f" ]]; then
+        warn "${f} is a link, not the installer's file -- left; the mode switch stays blocked (not-ready marker)."
+        return 0
+    fi
+    if ! rm -f -- "$f"; then
+        warn "Could not remove ${f} -- the mode switch stays blocked (not-ready marker) until the role is complete."
+        return 0
+    fi
+    if [[ "$u" == "$AUDITOR_CLAUDE_UNIT" ]]; then
+        rm -f -- "${d}/10-readonly.conf" || warn "Could not remove ${d}/10-readonly.conf."
+    fi
+    rmdir -- "$d" 2>/dev/null || true   # only when empty: the owner's drop-ins stay
+    log "${u}.service removed: its inputs are incomplete, no half engine pair is left for the mode switch."
+}
+
+# install_second_engines -- see the section head. Never dies on a missing input; writes the status file.
+install_second_engines() {
+    local r u state line summary="" tmp m joined marker_ok prep_ok status_ok=0 blocked
+    local -a prep_units=() bad_units=()
+    TEAM_PREP_READY=0
+    dual_engine_wanted || return 0
+    step 12 "Installing the second engine of every enabled role (TEAM: Claude <-> GPT switch)"
+    DUAL_ENGINE_LINES=(); DUAL_ENGINE_LOGINS=(); SE_UNBLOCKED=()
+    # Codex team r5 H-R5-1: the TEAM-preparation state goes first, before any engine of this run changes (also before
+    # the Hermes engine download); written = the condition for preparing any role, like the marker per role below
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do
+        _second_engine_role_on "$r" && prep_units+=("$(second_engine_unit "$r")")
+    done
+    prep_ok=1
+    _team_prep_set preparing "${prep_units[@]}" || prep_ok=0
+    (( prep_ok )) || warn "TEAM preparation state $(_team_prep_file) not written: no second engine is prepared in this run."
+    # one Hermes engine for every Hermes home (the Auditor's pinned checkout); a failed download = incomplete roles
+    HERMES_ENGINE_OK=0
+    # (a subshell: the engine install dies on a failed download, here that only marks the Hermes roles incomplete)
+    if [[ -x "$(auditor_hermes_bin)" ]] || ( _install_hermes_engine ); then
+        if [[ -x "$(auditor_hermes_bin)" ]]; then HERMES_ENGINE_OK=1; fi
+    fi
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do
+        u=$(second_engine_unit "$r")
+        SE_MISSING=()
+        if ! _second_engine_role_on "$r"; then
+            line="role=${r} unit=${u} state=skipped (role not enabled)"
+            state=skipped
+        else
+            # Codex team r3 H3 / r4 H-R4-2: a written not-ready marker is the condition for preparing the role at all
+            # (set before anything is prepared, cleared only once it is complete), and its ready stamp goes first
+            # (a stamp that cannot go here is tried again below when the role ends incomplete, and named there;
+            # a complete role writes it anew)
+            marker_ok=1
+            _engine_mark_not_ready "$u" "role=${r} unit=${u} state=preparing" || marker_ok=0
+            _engine_unstamp_ready "$u" || true
+            # Codex team r5 H-R5-1 (migration): a unit of an older installer (no tag) is tagged now, so the stamp
+            # removed above (or never written) blocks it until this run stamps it complete
+            _se_migrate_tag "$u" || SE_MISSING+=("ready-stamp tag on the existing ${u}.service (not written)")
+            SE_DEGRADED=()
+            if (( ! prep_ok )); then
+                SE_MISSING+=("TEAM preparation state $(_team_prep_file) (not written: the role is not prepared)")
+            elif (( ! marker_ok )); then
+                SE_MISSING+=("not-ready marker $(_engine_marker_dir)/${u} (not written: the role is not prepared)")
+            elif (( ${#SE_MISSING[@]} )); then
+                :   # an old unit that could not be tagged: not prepared either
+            else
+                _second_engine_prepare "$r"
+                # Codex team r6 H-R6-5: the lead's readiness covers its primary engine too
+                [[ "$r" == lead ]] && _lead_primary_check
+            fi
+            if (( ${#SE_MISSING[@]} == 0 )); then
+                line="role=${r} unit=${u} state=complete"
+                if (( ${#SE_DEGRADED[@]} )); then
+                    joined=""
+                    for m in "${SE_DEGRADED[@]}"; do joined+="${m}; "; done
+                    line+=" degraded=${joined%; }"
+                fi
+                # the stamp first, then the marker: the switch never sees neither; a failure of either = not complete
+                if ! _engine_stamp_ready "$u" "$line"; then
+                    SE_MISSING+=("ready stamp $(_engine_ready_dir)/${u} (not written)")
+                elif ! _engine_clear_not_ready "$u"; then
+                    SE_MISSING+=("not-ready marker $(_engine_marker_dir)/${u} (not removed)")
+                fi
+            fi
+            if (( ${#SE_MISSING[@]} == 0 )); then
+                state=complete
+            else
+                _engine_unstamp_ready "$u" || SE_MISSING+=("ready stamp $(_engine_ready_dir)/${u} (not removed)")
+                joined=""
+                for m in "${SE_MISSING[@]}"; do joined+="${m}; "; done
+                line="role=${r} unit=${u} state=incomplete missing=${joined%; }"
+                state=INCOMPLETE
+                bad_units+=("$u")
+                warn "role ${r}: second engine ${u} NOT installed (incomplete): missing ${line#*missing=} -- the mode switch refuses until it is complete (fix it, then re-run the installer)."
+                if (( marker_ok )); then
+                    # the text of the marker written above is updated; if that fails the old one must still be there
+                    _engine_mark_not_ready "$u" "$line" \
+                        || [[ -f "$(_engine_marker_dir)/${u}" ]] || marker_ok=0
+                fi
+                _second_engine_drop_stale "$u"
+                if (( ! marker_ok )) && _se_switch_unblocked "$u"; then
+                    SE_UNBLOCKED+=("$u")
+                fi
+            fi
+        fi
+        DUAL_ENGINE_LINES+=("$line")
+        summary+="${r} ${u} ${state}, "
+    done
+    for line in "${DUAL_ENGINE_LOGINS[@]}"; do
+        warn "owner's login still to do (${line%%:*}): ${line#*: }"
+    done
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    printf '%s\n' "${DUAL_ENGINE_LINES[@]}" >"$tmp"
+    if install -d -m 0755 -o root -g root "$INSTALL_STATE_ROOT" \
+            && install -m 0644 -o root -g root "$tmp" "${INSTALL_STATE_ROOT}/dual-engine.status" \
+            && cmp -s -- "$tmp" "${INSTALL_STATE_ROOT}/dual-engine.status"; then
+        status_ok=1
+    else
+        warn "Could not write ${INSTALL_STATE_ROOT}/dual-engine.status."
+    fi
+    # lib/agent-mode-switch.sh reads it from the dir of the licence dir (INSTALL_STATE_ROOT unless
+    # NEUROOTDEL_AZV_LICENSE_DIR moved the licence): a copy there, or the run counts as status not written
+    m="$(dirname -- "$AZV_LICENSE_DIR")"
+    if [[ "$m" != "$INSTALL_STATE_ROOT" ]]; then
+        install -d -m 0755 -o root -g root "$m" && install -m 0644 -o root -g root "$tmp" "${m}/dual-engine.status" \
+            && cmp -s -- "$tmp" "${m}/dual-engine.status" \
+            || { warn "Could not write ${m}/dual-engine.status."; status_ok=0; }
+    fi
+    if [[ "$summary" == *INCOMPLETE* ]]; then
+        warn "second engines: ${summary%, } (status: ${INSTALL_STATE_ROOT}/dual-engine.status)"
+    else
+        ok "second engines: ${summary%, } (status: ${INSTALL_STATE_ROOT}/dual-engine.status)"
+    fi
+    # Codex team r5 H-R5-1: the TEAM-preparation state goes only after a run in which every enabled role is complete
+    # and the status file is written; otherwise it stays and names what is not ready (if even that rewrite fails, the
+    # state written at the start, with every unit of the run, is still there)
+    # Codex team r6 H-R6-1: inside main() (TEAM_PREP_HOLD) the state stays until team_prep_finish, after the shared
+    # Claude hooks are on too; here only the result is recorded
+    if (( prep_ok && status_ok )) && (( ${#bad_units[@]} == 0 && ${#SE_UNBLOCKED[@]} == 0 )); then
+        if (( TEAM_PREP_HOLD )); then
+            TEAM_PREP_READY=1
+        else
+            _team_prep_clear \
+                || warn "Could not remove $(_team_prep_file): every second engine is complete, but the mode switch stays blocked until it is gone (rm it as root, or re-run the installer)."
+        fi
+    elif (( prep_ok )); then
+        if (( status_ok )); then
+            _team_prep_set incomplete "${bad_units[@]}" || true
+        else
+            _team_prep_set status-not-written "${prep_units[@]}" || true
+        fi
+    fi
+    # Codex team r4 H-R4-2 / r5 H-R5-1: an engine that is not ready, whose unit stays and for which neither a not-ready
+    # marker could be written nor a ready stamp is missing: the install stops here (the dir must be fixed). The switch
+    # still refuses while the TEAM-preparation state or the stored status (state=incomplete) names it.
+    if (( ${#SE_UNBLOCKED[@]} )); then
+        blocked=""
+        [[ -f "$(_team_prep_file)" ]] && blocked+=" $(_team_prep_file)"
+        for u in "${SE_UNBLOCKED[@]}"; do
+            if _de_status_says_incomplete "$u"; then blocked+=" $(_de_status_switch_file)"; break; fi
+        done
+        if [[ -n "$blocked" ]]; then
+            die "not ready: ${SE_UNBLOCKED[*]}: its unit is still there and no not-ready marker could be written in $(_engine_marker_dir) (nor its ready stamp in $(_engine_ready_dir) removed). The mode switch stays blocked by${blocked}. Do not switch modes; fix that dir (root's, writable), then re-run the installer."
+        fi
+        die "cannot block the mode switch for ${SE_UNBLOCKED[*]}: not ready, its unit is still there and no not-ready marker could be written in $(_engine_marker_dir) (nor its ready stamp in $(_engine_ready_dir) removed, nor the TEAM preparation state or the status file written). Do not switch modes; fix those dirs (root's, writable), then re-run the installer."
+    fi
+}
+
+# _second_engine_prepare <role> -- the second engine of that role (see the section head)
+_second_engine_prepare() {
+    case "$1" in
+        auditor|lead) _second_engine_claude "$1" ;;
+        *) _second_engine_hermes "$1" ;;
+    esac
+}
+
+# _dual_engine_final_notes -- what the TEAM switch still needs, per role (only after a TEAM install).
+_dual_engine_final_notes() {
+    (( ${#DUAL_ENGINE_LINES[@]} )) || return 0
+    local line
+    printf '  %b2b.%b Second engines for the Claude <-> GPT team switch (installed disabled; the switch turns them on):\n' "$C_YELLOW" "$C_NC"
+    for line in "${DUAL_ENGINE_LINES[@]}"; do printf '        %s\n' "$line"; done
+    if (( ${#DUAL_ENGINE_LOGINS[@]} )); then
+        printf '      The owner logs in once per engine home, then runs the installer again:\n'
+        for line in "${DUAL_ENGINE_LOGINS[@]}"; do printf '        %s\n' "${line#*: }"; done
+    fi
+    printf '      Until every enabled role is complete, `mode gpt` / `mode claude` refuses (rc 4) and names the role.\n\n'
+}
+
+# _engine_partner_blocks <unit> -- the other engine of a role is NOT confirmed disabled and stopped (Codex team r3 H1:
+# enabled, running without autostart, starting, or a state systemd cannot tell, with or without its unit file here):
+# enable_services then neither enables nor starts this role's primary engine (two engines on one bot token).
+# UNIT_STATE_TXT names what systemd said.
+_engine_partner_blocks() { ! _unit_confirmed_off "$1"; }
 
 # render_jarvis_unit <dst> <plugin_dir> <env_file> -- the main agent's unit, explicit model id.
 render_jarvis_unit() {
@@ -2349,8 +4279,9 @@ _write_agent_workspace() {
     fi
     _write_if_absent "$claude_md_tmp" "${ws}/CLAUDE.md" 0644
 
-    # core/USER.md -- operator profile
-    local user_tmp
+    # core/USER.md -- operator profile; a name given at install is the main agent's chosen name (skill onboarding)
+    local user_tmp name_line=""
+    [[ "$MAIN_AGENT_NAME" == "Jarvis" || "$kind" == coder ]] || name_line="**Имя агента:** ${MAIN_AGENT_NAME}"$'\n'
     user_tmp=$(mktemp)
     TMPFILES+=("$user_tmp")
     cat > "$user_tmp" <<UEOF
@@ -2360,7 +4291,7 @@ _write_agent_workspace() {
 **Name:** ${OPERATOR_NAME}
 **Timezone:** ${OPERATOR_TIMEZONE}
 **Preferred language:** ${OPERATOR_LANGUAGE}
-
+${name_line}
 ## Notes
 - Edit this file freely -- the agent reads it on every start.
 UEOF
@@ -2436,6 +4367,76 @@ SREOF
 
     printf '# decisions.md -- last 14 days of decisions (@include)\n' > "$stub_tmp"
     _write_if_absent "$stub_tmp" "${ws}/core/warm/decisions.md" 0644
+
+    # The owner's business knowledge: the main agent runs the full onboarding (skills/onboarding) into it.
+    [[ "$kind" == coder ]] || _write_knowledge_skeleton
+}
+
+# _write_knowledge_skeleton -- ~/knowledge/: one folder per brief block A-I + istochniki/ keisy/ media/, a README
+# index, the sources register and open-questions.md (skills/onboarding/references/brief-bank.md, section 3).
+# Shared by every role (same user), already in the memory backup. Only what is missing is created: an existing
+# dir keeps its mode and owner, an existing file its text; a symlink anywhere on the way = nothing written.
+KNOWLEDGE_BLOCKS=(01-lichnost 02-produkty 03-klienty 04-konkurenty 05-kontent-ton 06-prodazhi 07-cifry-celi 08-tabu
+                  09-komanda)
+_write_knowledge_skeleton() {
+    local kd="${AGENT_HOME}/knowledge" d tmp
+    for d in "$kd" "${kd}/istochniki" "${kd}/keisy" "${kd}/media" "${KNOWLEDGE_BLOCKS[@]/#/${kd}/}"; do
+        if [[ -L "$d" ]]; then
+            warn "${d} is a symlink -- knowledge/ skeleton not written."
+            return 0
+        fi
+        if [[ ! -d "$d" ]] && { [[ -e "$d" ]] || ! install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "$d"; }; then
+            warn "${d} is not a directory and cannot be created -- knowledge/ skeleton not written."
+            return 0
+        fi
+    done
+    tmp=$(mktemp)
+    TMPFILES+=("$tmp")
+    cat >"$tmp" <<'KEOF'
+# knowledge/ -- бизнес владельца
+
+Знания о бизнесе владельца для всей команды. Заполняет основной агент по навыку `onboarding`
+(справочник `skills/onboarding/references/brief-bank.md`); остальные роли читают отсюда и
+не переспрашивают. Каждый факт: одна строка, в конце источник и дата. Неподтверждённое помечено
+«черновик из материалов».
+
+| Папка | Что внутри |
+|---|---|
+| `istochniki/` | сырьё как прислали; реестр в `istochniki/README.md` |
+| `01-lichnost/` | путь, регалии, роль и образ, методика (`methodika.md`), убеждения |
+| `02-produkty/` | продукты, тарифы, цены (публичная / только на созвоне), ёмкость |
+| `03-klienty/` | портрет, сегменты, боли, желания, возражения и ответы, частые вопросы |
+| `04-konkurenty/` | конкуренты ссылками, что нравится и нет, референсы и антиреференсы |
+| `05-kontent-ton/` | зачем соцсети, аккаунты, лучшие и худшие ролики, форматы, визуал |
+| `06-prodazhi/` | путь клиента, переписка, созвон, воронки, лид-магниты, что пробовали |
+| `07-cifry-celi/` | точка А с датой, заявки и продажи, цель на 3 месяца, календарь |
+| `08-tabu/` | табу, нельзя обещать, закрытое личное, согласия на кейсы |
+| `09-komanda/` | люди и роли, согласование, часовые пояса, где общаться |
+| `keisy/` | кейсы и отзывы, поле «можно публично: да / нет / без лица» |
+| `media/` | индекс фото и видео владельца в `media/README.md` |
+| `open-questions.md` | что не выяснено, кому задать, когда спросили |
+
+Секретов, паролей, реквизитов, паспортных данных и телефонов здесь нет.
+KEOF
+    _write_if_absent "$tmp" "${kd}/README.md" 0600
+    printf '# Реестр источников
+
+| Файл | Дата | Откуда | Что внутри | Разобран |
+|---|---|---|---|---|
+' >"$tmp"
+    _write_if_absent "$tmp" "${kd}/istochniki/README.md" 0600
+    printf '# Фото и видео владельца
+
+| Что | Где лежит | Можно публиковать |
+|---|---|---|
+' >"$tmp"
+    _write_if_absent "$tmp" "${kd}/media/README.md" 0600
+    printf '# Открытые вопросы
+
+| Вопрос | Блок | Кому задать | Когда спросили | Статус |
+|---|---|---|---|---|
+' >"$tmp"
+    _write_if_absent "$tmp" "${kd}/open-questions.md" 0600
 }
 
 # =============================================================================
@@ -2453,9 +4454,68 @@ render_richard_env() {
         RICHARD_HOME         "$RICHARD_HOME"
 }
 
+# _doctor_main_agent <line|restart|handoff|skills> -- for templates/richard-DOCTOR.md (#2068 G4): who the main agent of THIS install
+# is (_team_main_role: Jarvis, or the first chosen of lead / coder / auditor), its unit and folder (line); how the
+# doctor restarts it (restart: whole lines with their newline, empty when there is nobody to restart). Jarvis renders
+# exactly as before, plus its GPT unit on a TEAM install.
+_doctor_main_agent() {
+    local gpt="" role
+    role=$(_team_main_role)
+    if [[ "$1" == line ]]; then
+        case "$role" in
+            jarvis) dual_engine_wanted && gpt=" (в режиме GPT \`${MAIN_GPT_UNIT}\`)"
+                    printf '%s: основной агент владельца, служба `%s`%s, рабочая папка\n  `%s/.claude-lab/jarvis/.claude/`.' \
+                        "$MAIN_AGENT_NAME" "$JARVIS_UNIT" "$gpt" "$AGENT_HOME" ;;
+            lead) printf 'Руководитель: основной агент владельца, служба `%s` (движок GPT; на движке Claude `%s`),\n  его папка `%s`.' \
+                        "$LEAD_UNIT" "$LEAD_CLAUDE_UNIT" "$(lead_hermes_home)" ;;
+            coder) dual_engine_wanted && gpt=" (в режиме GPT \`${CODER_GPT_UNIT}\`)"
+                   printf 'Coder: основной агент владельца, служба `%s`%s, рабочая папка\n  `%s/.claude-lab/coder/.claude/`.' \
+                        "$CODER_UNIT" "$gpt" "$AGENT_HOME" ;;
+            auditor) printf 'Auditor: основной агент владельца, служба `%s`, его папка `%s`.' "$AUDITOR_UNIT" "$(auditor_hermes_home)" ;;
+            *) printf 'Других агентов, кроме тебя, на этом сервере сейчас нет.' ;;
+        esac
+        return 0
+    fi
+    if [[ "$1" == handoff || "$1" == skills ]]; then
+        local ws=""
+        case "$role" in
+            jarvis) ws="${AGENT_HOME}/.claude-lab/jarvis/.claude" ;;
+            coder) ws="${AGENT_HOME}/.claude-lab/coder/.claude" ;;
+        esac
+        if [[ "$1" == handoff ]]; then
+            case "$role" in
+                jarvis|coder) printf '`%s/core/hot/handoff.md`' "$ws" ;;
+                lead) printf '`%s/handoff.md`' "$(lead_hermes_home)" ;;
+                auditor) printf '`%s/handoff.md`' "$(auditor_hermes_home)" ;;
+                *) printf 'основного агента на сервере нет' ;;
+            esac
+        else
+            case "$role" in
+                jarvis|coder) printf '`%s/skills-index.md` (движок GPT: инструмент `skills_list`)' "$ws" ;;
+                *) printf 'инструмент `skills_list`, затем `skill_view`' ;;
+            esac
+        fi
+        return 0
+    fi
+    case "$role" in
+        jarvis|coder)
+            local u=$JARVIS_UNIT; [[ "$role" == coder ]] && u=$CODER_UNIT
+            printf -- '- Перезапуск основного агента: `echo %s > /tmp/channel-restart-request` (сторож перезапустит,\n  когда его ход закончится). Прямой `systemctl restart %s` только если очередь не сработала\n  за 2 минуты.\n' "$role" "$u" ;;
+        lead) printf -- '- Перезапуск Руководителя очередью сторожа не делается: называешь владельцу точную команду\n  `sudo systemctl restart %s` (в режиме Claude `%s`) и ждёшь, пока он её выполнит.\n' \
+                    "$LEAD_UNIT" "$LEAD_CLAUDE_UNIT" ;;
+        auditor) printf -- '- Перезапуск Аудитора: называешь владельцу точную команду `sudo systemctl restart %s` и ждёшь.\n' "$AUDITOR_UNIT" ;;
+    esac
+}
+
 # render_doctor_role <dst> -- the doctor's role file: the client's agent names come from this install.
 render_doctor_role() {
+    local restart
+    restart="$(_doctor_main_agent restart; printf x)"; restart=${restart%x}
     render_template "${TEMPLATES_DIR}/richard-DOCTOR.md" "$1" \
+        MAIN_LINE "$(_doctor_main_agent line)" \
+        MAIN_RESTART "$restart" \
+        MAIN_HANDOFF "$(_doctor_main_agent handoff)" \
+        MAIN_SKILLS  "$(_doctor_main_agent skills)" \
         DOCTOR_NAME "$DOCTOR_NAME" \
         AGENT_NAME  "$MAIN_AGENT_NAME" \
         AGENT_UNIT  "$JARVIS_UNIT" \
@@ -2539,6 +4599,7 @@ install_richard() {
     unit_tmp=$(mktemp)
     render_template "${TEMPLATES_DIR}/claude-richard.service" "$unit_tmp" \
         USER "$AGENT_USER"
+    _first_engine_unit_token "$unit_tmp" || die "Could not name the Claude token file in claude-richard.service."
     install -m 0644 -o root -g root "$unit_tmp" /etc/systemd/system/claude-richard.service
     rm -f "$unit_tmp"
 
@@ -3165,6 +5226,10 @@ SJEOF
 # =============================================================================
 
 install_skills() {
+    if ! role_selected jarvis; then
+        log "Skills: Jarvis is not among the chosen roles (${TEAM_ROLES_SEL}): no skills dir of his is created."
+        return 0
+    fi
     step 9 "Installing ${#SKILLS_FROM_TEMPLATE[@]} template + ${#SKILLS_FROM_INSTALLER[@]} bundled skills"
 
     local dst_parent="${AGENT_HOME}/.claude-lab/jarvis/.claude/skills"
@@ -3233,6 +5298,88 @@ install_skills() {
         link_skills_into_plugin "$coder_skills" "${AGENT_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code"
         ok "Coder skills: ${copied} copied, ${present} already there (kept) in ${coder_skills}"
     fi
+    install_skills_index
+}
+
+# skills_index_render <skills dir> <dst> -- one line per skill <skills dir>/<name>/SKILL.md: the name and the
+# frontmatter description, trimmed to 160 chars. Dot dirs and <name>.prev of install_skill_bundle are skipped.
+skills_index_render() {
+    python3 - "$1" >"$2" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+LIMIT = 160
+BLOCK = {"", ">", "|", ">-", "|-", ">+", "|+"}
+
+
+def description(md: Path) -> str:
+    try:
+        lines = md.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    if not lines or lines[0].strip() != "---":
+        return ""
+    parts: list[str] = []
+    grab = False
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            break
+        if grab:
+            if ln[:1] in (" ", "\t") or not ln.strip():
+                parts.append(ln.strip())
+                continue
+            break
+        m = re.match(r"description:\s*(.*)$", ln)
+        if m:
+            v = m.group(1).strip()
+            if v not in BLOCK:
+                parts.append(v)
+            grab = True
+    text = re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if len(text) > LIMIT:
+        text = text[:LIMIT].rsplit(" ", 1)[0].rstrip(" ,.;:") + "…"
+    return text
+
+
+root = Path(sys.argv[1])
+names = sorted(d.name for d in root.iterdir()
+               if not d.name.startswith(".") and not d.name.endswith(".prev") and (d / "SKILL.md").is_file())
+print("# Навыки (skills-index.md)\n")
+print("Собирает установщик при установке и обновлении: правка руками перезапишется.")
+print("Навык целиком: `skills/<имя>/SKILL.md`. Нужного нет, по порядку:")
+print("1. индекс локального архива навыков, если он есть на сервере;")
+print("2. skill-finder (skills.sh, со своей проверкой безопасности), ставишь только по слову владельца;")
+print("3. не нашлось: предложи владельцу свой навык: делаете работу по шагам вместе, потом упаковываешь её")
+print("   навыком `skill-creator`, даёшь имя и говоришь, как его вызывать.\n")
+for n in names:
+    d = description(root / n / "SKILL.md")
+    print(f"- `{n}`: {d}" if d else f"- `{n}`")
+if not names:
+    print("- навыков нет")
+PY
+}
+
+# install_skills_index -- skills-index.md beside the skills of Jarvis and of Coder (when its workspace is there),
+# rewritten on every install and update: the route map of every role points at it.
+install_skills_index() {
+    local ws tmp
+    for ws in "${AGENT_HOME}/.claude-lab/jarvis/.claude" "${AGENT_HOME}/.claude-lab/coder/.claude"; do
+        [[ -d "${ws}/skills" ]] || continue
+        if [[ -L "${ws}/skills-index.md" ]]; then
+            warn "${ws}/skills-index.md is a symlink -- skills index not written."
+            continue
+        fi
+        tmp=$(mktemp)
+        TMPFILES+=("$tmp")
+        if skills_index_render "${ws}/skills" "$tmp"; then
+            write_as_user "$tmp" "${ws}/skills-index.md" 0644
+        else
+            warn "Skills index for ${ws} not built."
+        fi
+    done
 }
 
 # link_skills_into_plugin <skills_dir> <plugin_root>
@@ -3568,6 +5715,10 @@ _coder_memory_cron_lines() {
 # them with the agent user's crontab: rotate-warm / trim-hot / compress-warm /
 # memory-rotate. (ov-session-sync is not scheduled: it idles without OpenViking.)
 install_memory_cron() {
+    if ! role_selected jarvis; then
+        log "Memory rotation: Jarvis is not among the chosen roles (${TEAM_ROLES_SEL}): his scripts and cron are not installed."
+        return 0
+    fi
     step 12 "Installing memory-rotation scripts + cron"
 
     local scripts_src
@@ -3716,7 +5867,7 @@ _guard_conf_has() {
 # when this run gave none.
 render_guard_conf() {
     local existing="${1:-}"
-    local agents labels mode chat wrules wclaude wturn fself fbots furl fenv fstyle stage cgroups offsite
+    local agents labels mode chat wrules wclaude wturn fself fbots furl fenv fstyle stage cgroups offsite chan
     agents=$(_guard_conf_get "$existing" CHANNEL_AGENTS)
     wrules="$(env_value WEIGHT_RULES_KB)"
     [[ -n "$wrules" ]] || wrules=$(_guard_conf_get "$existing" WEIGHT_RULES_KB)
@@ -3781,6 +5932,11 @@ render_guard_conf() {
         fi
     fi
     # The stage never goes back: a workshop re-run on an intensive server keeps Coder and Auditor checked.
+    # the channel agents the guard watches; Jarvis not chosen (--roles): he is not one of them, the list may be empty
+    chan="${agents:-jarvis}"
+    if ! role_selected jarvis; then
+        chan=$(tr ' ' '\n' <<<"${agents:-}" |{ grep -vx jarvis || true; } | paste -sd' ' -)
+    fi
     stage="${STAGE:-workshop}"
     [[ "$(_guard_conf_get "$existing" INSTALL_STAGE)" == intensive ]] && stage=intensive
     # Groups whose owner messages count as corrections: only this explicit list (kept on re-run).
@@ -3832,8 +5988,9 @@ AGENT_USER="$(_guard_conf_value "$AGENT_USER")"
 AGENT_HOME="$(_guard_conf_value "$AGENT_HOME")"
 LIB_DIR="$(_guard_conf_value "$GUARD_LIB_DIR")"
 CONFIG_ROOT="$(_guard_conf_value "$CONFIG_ROOT")"
-CHANNEL_AGENTS="$(_guard_conf_value "${agents:-jarvis}")"
-MAIN_AGENT="jarvis"
+AZV_LICENSE_DIR="$(_guard_conf_value "$AZV_LICENSE_DIR")"
+CHANNEL_AGENTS="$(_guard_conf_value "$chan")"
+MAIN_AGENT="$(_team_main_role)"
 AGENT_LABELS="$(_guard_conf_value "${labels:-jarvis=${MAIN_AGENT_NAME}}")"
 OWNER_NAME="$(_guard_conf_value "$OPERATOR_NAME")"
 OWNER_TG_ID="$(_guard_conf_value "$TG_USER_ID")"
@@ -3859,6 +6016,10 @@ SKILLS_EXPECTED="$(( ${#SKILLS_FROM_TEMPLATE[@]} + ${#SKILLS_FROM_INSTALLER[@]} 
 CORRECTION_GROUP_CHAT_IDS="$(_guard_conf_value "$cgroups")"
 OFFSITE_REPO="${offsite}"
 EOF
+    if [[ -n "$TEAM_ROLES_SEL" ]]; then
+        printf '# TEAM_ROLES: the roles chosen for this install (install.sh --roles, #2068); verify and the mode switch read it\n'
+        printf 'TEAM_ROLES="%s"\n' "$TEAM_ROLES_SEL"
+    fi
 }
 
 # _install_cron_file <name> <body> -- /etc/cron.d/<name>, root 0644, written atomically.
@@ -3916,13 +6077,17 @@ setup_agent_hooks() {
 
     add_hook "$user_settings" SessionStart compact "python3 ${lib}/compact-open-items-reminder.py" 20 || fail=1
     add_hook "$user_settings" SessionStart startup "python3 ${lib}/compact-open-items-reminder.py" 20 || fail=1
+    # what a restart cut off and the agent-run jobs to pick up, told once (lib/interrupted-work-notice.py)
+    add_hook "$user_settings" SessionStart startup "python3 ${lib}/interrupted-work-notice.py" 15 || fail=1
     add_hook "$user_settings" PreToolUse Bash "python3 ${hooks}/block-dangerous.py" 10 || fail=1
     add_hook "$user_settings" PreToolUse 'Edit|Write|MultiEdit' "bash ${hooks}/protect-files.sh" 10 || fail=1
     add_hook "$user_settings" PreToolUse Bash "bash ${hooks}/log-commands.sh" 5 || fail=1
     add_hook "$user_settings" PostToolUse 'Edit|Write|MultiEdit' "bash ${hooks}/review-reminder.sh" 5 || fail=1
     merge_json_file "$user_settings" '.env = (.env // {}) | (if .env | has("CLAUDE_CODE_AUTO_COMPACT_WINDOW") then . else .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "400000" end)' || fail=1
 
-    _setup_plugin_hooks jarvis "$JARVIS_ENV_DIR" 8089 || fail=1
+    if role_selected jarvis; then
+        _setup_plugin_hooks jarvis "$JARVIS_ENV_DIR" 8089 || fail=1
+    fi
     if [[ "$CODER_INSTALLED" == "1" ]]; then
         _setup_plugin_hooks coder "$CODER_ENV_DIR" "$CODER_WEBHOOK_PORT" || fail=1
     fi
@@ -4007,6 +6172,9 @@ _setup_plugin_hooks() {
 
 # install_agents_guard_cron -- the root watchdog, once a minute (stall, login, limit,
 # owner unanswered, restart queue). Alerts follow ALERT_MODE in guard.conf.
+# #2068 D3: flock -n in the line (like root-requests / resource): under load a tick that has not ended
+# yet makes cron skip the next one instead of starting another python (85 copies piled up on a 2-CPU
+# host). Its own lock file: the script's state lock (.lock in the state dir) must stay free for it.
 install_agents_guard_cron() {
     install -d -m 0700 -o root -g root "/var/lib/${AGENT_USER}-guard"
     _install_cron_file "${AGENT_USER}-agents-guard" "$(cat <<CRON
@@ -4014,7 +6182,7 @@ install_agents_guard_cron() {
 # Stop: touch /var/lib/${AGENT_USER}-guard/STOP ; alerts: python3 ${GUARD_LIB_DIR}/agents-guard.py --drain
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-* * * * * root /usr/bin/python3 ${GUARD_LIB_DIR}/agents-guard.py >/dev/null 2>>/var/log/${AGENT_USER}-guard.err
+* * * * * root /usr/bin/flock -n /run/${AGENT_USER}-agents-guard.lock /usr/bin/python3 ${GUARD_LIB_DIR}/agents-guard.py >/dev/null 2>>/var/log/${AGENT_USER}-guard.err
 CRON
 )"
 }
@@ -4103,6 +6271,15 @@ install_verify_command() {
         || warn "Could not link ${VERIFY_BIN}; run the check as: sudo bash ${GUARD_LIB_DIR}/verify-stage.sh"
 }
 
+# install_agent_run_linger -- lib/agent-run.py starts long work as a unit of the agent user's OWN systemd manager
+# (systemd-run --user), so a restart or a session reset of the agent does not kill it. That manager runs without a
+# login only when lingering is on for the agent user. A refusal is a warning: agent-run then says so on each start.
+install_agent_run_linger() {
+    if ! command -v loginctl >/dev/null 2>&1 || ! loginctl enable-linger "$AGENT_USER" 2>/dev/null; then
+        warn "Lingering not enabled for ${AGENT_USER}: agent-run jobs will not start (run: sudo loginctl enable-linger ${AGENT_USER})."
+    fi
+}
+
 # install_memory_offsite -- the nightly off-server copy of the memory to the owner's private GitHub repo
 # (memory-offsite.sh, as the agent user) and its morning watch (memory-offsite-watch.sh, root). The
 # deploy key is made now; the repo comes from NEUROOTDEL_BACKUP_REPO or later from neurootdel-offsite-setup.
@@ -4139,6 +6316,10 @@ install_guard() {
         [[ -f "$f" ]] || continue
         install -m 0755 -o root -g root "$f" "${GUARD_LIB_DIR}/${f#"$src"/}"
     done
+    # the receipt public key for the mode switch (agent-mode-switch.sh checks the tariff, #2068)
+    if [[ -f "${src}/azv-receipt.pub" ]]; then
+        install -m 0644 -o root -g root "${src}/azv-receipt.pub" "${GUARD_LIB_DIR}/azv-receipt.pub"
+    fi
 
     local conf="${GUARD_LIB_DIR}/guard.conf" conf_tmp
     conf_tmp=$(mktemp)
@@ -4189,6 +6370,7 @@ CRON
     install_auth_watch_cron
     install_root_requests_cron
     install_verify_command
+    install_agent_run_linger
     ok "Guard installed in ${GUARD_LIB_DIR}; cron: /etc/cron.d/${AGENT_USER}-{agents-reset,memory-backup,memory-offsite,agents-guard,service-watch,memory-weight,auth-watch,root-requests}"
 }
 
@@ -4701,8 +6883,15 @@ install_team_refs() {
     mem_dir="${AGENT_HOME}/.claude/projects/$(printf '%s' "${ws}/dashi-plugin-claude-code" | sed 's/[^A-Za-z0-9]/-/g')/memory"
     local fail=0 f tmp
 
-    as_agent mkdir -p "$shared" "$mem_dir" \
-        "${ws}/core/archive" "${ws}/library" || die "Could not create reference dirs as ${AGENT_USER}."
+    # jws=0: Jarvis is not a chosen role, nothing goes into his workspace (the shared references still do)
+    local jws=1
+    role_selected jarvis || jws=0
+    if (( jws )); then
+        as_agent mkdir -p "$shared" "$mem_dir" \
+            "${ws}/core/archive" "${ws}/library" || die "Could not create reference dirs as ${AGENT_USER}."
+    else
+        as_agent mkdir -p "$shared" || die "Could not create reference dirs as ${AGENT_USER}."
+    fi
 
     for f in team-rules STAFF AGENTS TOOLS PARALLEL-AGENTS LEARNINGS LESSONS-STARTER ROLE-ACCEPTANCE; do
         tmp=$(mktemp)
@@ -4723,8 +6912,10 @@ install_team_refs() {
     # Code style rules are the Coder's only (_install_code_rules below); an old copy for all agents goes off.
     _retire_home_code_rules
 
-    _install_memory_layout "$mem_dir" || fail=1
-    _agent_write "${tdir}/memory/library-INDEX.md" "${ws}/library/INDEX.md" 0644 1 || fail=1
+    if (( jws )); then
+        _install_memory_layout "$mem_dir" || fail=1
+        _agent_write "${tdir}/memory/library-INDEX.md" "${ws}/library/INDEX.md" 0644 1 || fail=1
+    fi
 
     # --solo: one agent and no programmers; the team rules, the root request memo and the team global are
     # references (Read on demand), one pointer line each in the agent's CLAUDE.md, never an @ (every turn).
@@ -4733,7 +6924,7 @@ install_team_refs() {
     if [[ "$SOLO" == "1" ]]; then
         # Laid down first: the pointer names the reference only when it is there (an owner-edited copy kept
         # in rules/ loads every turn and needs no pointer).
-        _install_learned_practices "${ws}/dashi-plugin-claude-code/plugin" || fail=1
+        if (( jws )); then _install_learned_practices "${ws}/dashi-plugin-claude-code/plugin" || fail=1; fi
         local lp_line=""
         if [[ -f "${ws}/dashi-plugin-claude-code/plugin/.claude/learned-practices/learned-practices.md" ]]; then
             # shellcheck disable=SC2088  # a path for the agent to read, ~ stays literal
@@ -4748,15 +6939,17 @@ install_team_refs() {
     if [[ "$SOLO" == "1" ]]; then
         _install_solo_refs "$shared" || fail=1
     fi
-    _ensure_marked_block "${ws}/CLAUDE.md" team-rules "$team_line" || fail=1
-    _dedup_red_secrets_rule "${ws}/CLAUDE.md" || fail=1
+    if (( jws )); then
+        _ensure_marked_block "${ws}/CLAUDE.md" team-rules "$team_line" || fail=1
+        _dedup_red_secrets_rule "${ws}/CLAUDE.md" || fail=1
+    fi
 
     # Root request carrier memo (managed): how to ask for a privileged action, @ in each channel agent.
     tmp=$(mktemp)
     TMPFILES+=("$tmp")
     render_template "${tdir}/shared/TOOLS-root-requests.md" "$tmp" LIB "$GUARD_LIB_DIR" USER "$AGENT_USER"
     _agent_write "$tmp" "${shared}/TOOLS-root-requests.md" 0644 0 || fail=1
-    _ensure_marked_block "${ws}/CLAUDE.md" root-requests "$root_line" || fail=1
+    if (( jws )); then _ensure_marked_block "${ws}/CLAUDE.md" root-requests "$root_line" || fail=1; fi
 
     # Editorial loop (codex-check skill + text-critics.sh): settings OFF until the owner logs into
     # Codex, and an empty text standard. Both written only when missing: the owner's from then on.
@@ -4778,16 +6971,28 @@ install_team_refs() {
             || die "Could not create Coder reference dirs as ${AGENT_USER}."
         _install_memory_layout "$cmem" || fail=1
         _agent_write "${tdir}/memory/library-INDEX.md" "${cws}/library/INDEX.md" 0644 1 || fail=1
-        _ensure_marked_block "${cws}/CLAUDE.md" team-rules "@~/.claude-lab/shared/team-rules.md" || fail=1
+        # --solo (also on TEAM): the learned practices go to the reference dir (not loaded every turn), so the
+        # Coder's CLAUDE.md names them, as Jarvis's does (the pointer only when the reference is there).
+        local coder_team_line="@~/.claude-lab/shared/team-rules.md"
+        if [[ "$SOLO" == "1" ]]; then
+            _install_learned_practices "${cws}/dashi-plugin-claude-code/plugin" || fail=1
+            if [[ -f "${cws}/dashi-plugin-claude-code/plugin/.claude/learned-practices/learned-practices.md" ]]; then
+                # shellcheck disable=SC2088  # a path for the agent to read, ~ stays literal
+                coder_team_line+=$'\n'"- опыт агентов: ~/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin/.claude/learned-practices/learned-practices.md"
+            fi
+        fi
+        _ensure_marked_block "${cws}/CLAUDE.md" team-rules "$coder_team_line" || fail=1
         _dedup_red_secrets_rule "${cws}/CLAUDE.md" || fail=1
         _ensure_marked_block "${cws}/CLAUDE.md" root-requests "@~/.claude-lab/shared/TOOLS-root-requests.md" || fail=1
     fi
 
-    if [[ "$SOLO" != "1" ]]; then
+    if [[ "$SOLO" != "1" ]] && (( jws )); then
         _install_learned_practices "${ws}/dashi-plugin-claude-code/plugin" || fail=1
     fi
     if [[ "$CODER_INSTALLED" == "1" ]]; then
-        _install_learned_practices "${AGENT_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin" || fail=1
+        if [[ "$SOLO" != "1" ]]; then   # --solo: laid down above, before the pointer to it
+            _install_learned_practices "${AGENT_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin" || fail=1
+        fi
         _install_code_rules "${AGENT_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin" || fail=1
     fi
 
@@ -4802,13 +7007,116 @@ install_team_refs() {
 # STEP 13: SYSTEMD ENABLE (do not start yet -- OAuth + tokens required first)
 # =============================================================================
 
+# _enable_gpt_engine <role> <claude unit> <gpt unit> -- #2068 H1 (_team_gpt_start): the role starts on its GPT engine,
+# enabled for autostart and started once its Hermes home holds the owner's ChatGPT login. Never next to its Claude
+# engine: that one must be confirmed disabled and stopped (else nothing changes, warned).
+_enable_gpt_engine() {
+    local r=$1 cu=$2 gu=$3
+    if [[ ! -f "/etc/systemd/system/${gu}.service" ]]; then
+        warn "${gu} NOT enabled: the GPT engine of role ${r} is not installed (see dual-engine.status) and there is no Claude login for ${cu} -- role ${r} does not run until one of them is fixed (then re-run the installer)."
+    elif _engine_partner_blocks "$cu"; then
+        warn "${gu} NOT enabled: ${cu} is not confirmed disabled and stopped (${UNIT_STATE_TXT}); stop it first."
+    else
+        systemctl enable "${gu}.service" --quiet
+        if _hermes_logged_in_at "$(role_hermes_home "$r")"; then
+            if systemctl restart "${gu}.service" 2>/dev/null; then
+                ok "${gu} enabled + started (GPT mode: no Claude login on this server)."
+            else
+                warn "${gu} enabled, but start failed -- check 'journalctl -u ${gu}'."
+            fi
+        else
+            log "${gu} enabled -- will start after the ChatGPT login in $(role_hermes_home "$r") (final notes)."
+        fi
+    fi
+}
+
+# _role_gpt_engine <role> -- "<unit> <Hermes home>" of the role's GPT engine (the one GPT mode runs)
+_role_gpt_engine() {
+    case "$1" in
+        jarvis) printf '%s %s' "$MAIN_GPT_UNIT" "$(role_hermes_home jarvis)" ;;
+        coder) printf '%s %s' "$CODER_GPT_UNIT" "$(role_hermes_home coder)" ;;
+        richard) printf '%s %s' "$RICHARD_GPT_UNIT" "$(role_hermes_home richard)" ;;
+        auditor) printf '%s %s' "$AUDITOR_UNIT" "$(auditor_hermes_home)" ;;
+        lead) printf '%s %s' "$LEAD_UNIT" "$(lead_hermes_home)" ;;
+    esac
+}
+# _team_gpt_roles_ready -- #2068 D2: every role of this install (_second_engine_role_on) has its GPT engine unit
+# installed and enabled in systemd and the owner's ChatGPT login in its Hermes home. rc 1 = not; TEAM_GPT_NOT_READY
+# names what is missing, per role.
+TEAM_GPT_NOT_READY=()
+_team_gpt_roles_ready() {
+    local r u hh a
+    TEAM_GPT_NOT_READY=()
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do
+        _second_engine_role_on "$r" || continue
+        read -r u hh <<<"$(_role_gpt_engine "$r")"
+        a=$(systemctl is-enabled "$u" 2>/dev/null || true); a=${a%%$'\n'*}
+        if [[ ! -f "/etc/systemd/system/${u}.service" || "$a" != enabled ]]; then
+            TEAM_GPT_NOT_READY+=("${r}: ${u} not enabled")
+        elif ! _hermes_logged_in_at "$hh"; then
+            TEAM_GPT_NOT_READY+=("${r}: no ChatGPT login in ${hh}")
+        fi
+    done
+    (( ${#TEAM_GPT_NOT_READY[@]} == 0 ))
+}
+
+# _team_gpt_record_mode -- #2068 H1: after enable_services in GPT mode the mode file of lib/agent-mode-switch.sh says
+# gpt, once systemd shows the main agent's GPT engine enabled and its Claude engine confirmed off (else not written,
+# warned: the switch's status then names what runs).
+_team_gpt_record_mode() {
+    local m cu gu a f d
+    m=$(_team_main_role)
+    case "$m" in
+        jarvis) cu=$JARVIS_UNIT; gu=$MAIN_GPT_UNIT ;;
+        coder) cu=$CODER_UNIT; gu=$CODER_GPT_UNIT ;;
+        richard) cu=claude-richard; gu=$RICHARD_GPT_UNIT ;;
+        auditor) cu=$AUDITOR_CLAUDE_UNIT; gu=$AUDITOR_UNIT ;;
+        *) cu=$LEAD_CLAUDE_UNIT; gu=$LEAD_UNIT ;;
+    esac
+    a=$(systemctl is-enabled "$gu" 2>/dev/null || true); a=${a%%$'\n'*}
+    if [[ "$a" != enabled ]]; then
+        warn "mode gpt NOT recorded: the main agent's GPT engine ${gu} is not enabled (${a:-no answer}); see: agent-mode-switch.sh status"
+        return 0
+    fi
+    if ! _unit_confirmed_off "$cu"; then
+        warn "mode gpt NOT recorded: ${cu} is not confirmed disabled and stopped (${UNIT_STATE_TXT}); see: agent-mode-switch.sh status"
+        return 0
+    fi
+    # #2068 D2: only once the GPT engines of every chosen role are complete and enabled. A first pass before the
+    # ChatGPT logins must not record gpt: the next run (after the logins) would be refused by azv_mode_guard.
+    local -a incomplete=()
+    _team_gpt_roles_ready || incomplete=("${TEAM_GPT_NOT_READY[@]}")
+    if (( TEAM_PREP_HOLD )) && (( ! TEAM_PREP_READY )); then incomplete+=("TEAM preparation not complete"); fi
+    if (( ${#incomplete[@]} )); then
+        printf -v a '%s; ' "${incomplete[@]}"
+        warn "mode gpt NOT recorded: the GPT engines of the chosen roles are not complete yet (${a%; }). Do the ChatGPT logins named above, then re-run the installer."
+        return 0
+    fi
+    f="${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}"
+    d=$(dirname -- "$f")
+    if install -d -m 0755 -o root -g root "$d" && printf 'gpt\n' >"${f}.new" && mv -fT -- "${f}.new" "$f" \
+            && [[ -f "$f" && ! -L "$f" && "$(head -n1 -- "$f")" == gpt ]]; then
+        ok "Mode recorded: gpt (${f}) -- no Claude login on this server, the team runs on its GPT engines; \`mode claude\` works once the owner has logged in to Claude."
+    else
+        rm -f -- "${f}.new" 2>/dev/null || true
+        warn "Could not write ${f} (mode gpt): the switch reads the mode from the main agent's units instead."
+    fi
+}
+
 enable_services() {
     step 13 "Enabling systemd services (and starting if OAuth is already set up)"
 
     systemctl daemon-reload
 
+    # #2068 H1: a role selection and no Claude login at all = the team starts on its GPT engines
+    local gpt_start=0
+    if _team_gpt_start; then
+        gpt_start=1
+        log "No Claude login on this server (${AGENT_HOME}/.claude/.credentials.json, $(claude_token_env_file)): every chosen role starts on its GPT engine (mode gpt)."
+    fi
+
     local oauth_ready="no"
-    if [[ -f "${AGENT_HOME}/.claude/.credentials.json" ]]; then
+    if _first_engine_login_ok; then   # .credentials.json, else the role's usable token file (#2068)
         oauth_ready="yes"
     fi
 
@@ -4816,8 +7124,14 @@ enable_services() {
     # start -- but only when OAuth credentials exist, otherwise the unit crashes.
     # Decide by the written channel.env: a token filled in by hand earlier
     # counts even when this run got no answer.
-    if ! _env_has_value "${JARVIS_ENV_DIR}/channel.env" TELEGRAM_BOT_TOKEN; then
+    if ! role_selected jarvis; then
+        log "${JARVIS_UNIT}: Jarvis is not among the chosen roles (${TEAM_ROLES_SEL}), not installed."
+    elif ! _env_has_value "${JARVIS_ENV_DIR}/channel.env" TELEGRAM_BOT_TOKEN; then
         log "${JARVIS_UNIT} NOT enabled (no token) -- fill ${JARVIS_ENV_DIR}/channel.env, see the final notes."
+    elif (( gpt_start )); then
+        _enable_gpt_engine jarvis "$JARVIS_UNIT" "$MAIN_GPT_UNIT"
+    elif _engine_partner_blocks "$MAIN_GPT_UNIT"; then
+        warn "${JARVIS_UNIT} NOT enabled: the main agent runs on ${MAIN_GPT_UNIT} (mode switch) or its state is not confirmed disabled and stopped (${UNIT_STATE_TXT}); switch back with \`mode claude\` or stop it first."
     elif ! _retire_legacy_gateway; then
         # Two pollers on one bot token fight (409): no start while the old one runs.
         warn "${JARVIS_UNIT} NOT started: old ${LEGACY_GATEWAY_UNIT} is still running. Stop it, then: sudo systemctl enable ${JARVIS_UNIT} && sudo systemctl restart ${JARVIS_UNIT}"
@@ -4838,6 +7152,10 @@ enable_services() {
     if [[ "$CODER_INSTALLED" == "1" ]]; then
         if ! _env_has_value "${CODER_ENV_DIR}/channel.env" TELEGRAM_BOT_TOKEN; then
             log "${CODER_UNIT} NOT enabled (no token in ${CODER_ENV_DIR}/channel.env)."
+        elif (( gpt_start )); then
+            _enable_gpt_engine coder "$CODER_UNIT" "$CODER_GPT_UNIT"
+        elif _engine_partner_blocks "$CODER_GPT_UNIT"; then
+            warn "${CODER_UNIT} NOT enabled: the Coder runs on ${CODER_GPT_UNIT} (mode switch) or its state is not confirmed disabled and stopped (${UNIT_STATE_TXT})."
         else
             systemctl enable "${CODER_UNIT}.service" --quiet
             if [[ "$oauth_ready" == "yes" ]]; then
@@ -4852,7 +7170,10 @@ enable_services() {
         fi
     fi
 
-    if [[ "$AUDITOR_INSTALLED" == "1" ]]; then
+    if [[ "$AUDITOR_INSTALLED" == "1" ]] && _engine_partner_blocks "$AUDITOR_CLAUDE_UNIT"; then
+        # the switch moved the Auditor to its Claude engine: hermes-auditor next to it = two engines on one bot
+        warn "${AUDITOR_UNIT} NOT enabled: the Auditor runs on ${AUDITOR_CLAUDE_UNIT} (mode switch) or its state is not confirmed disabled and stopped (${UNIT_STATE_TXT}); ${AUDITOR_UNIT} stays as it was."
+    elif [[ "$AUDITOR_INSTALLED" == "1" ]]; then
         systemctl enable "${AUDITOR_UNIT}.service" "${AUDITOR_BRIDGE_UNIT}.service" --quiet
         if _auditor_logged_in; then
             if systemctl restart "${AUDITOR_UNIT}.service" "${AUDITOR_BRIDGE_UNIT}.service" 2>/dev/null; then
@@ -4865,10 +7186,34 @@ enable_services() {
         fi
     fi
 
-    if [[ -n "$RICHARD_BOT_TOKEN" ]]; then
+    # Руководитель (lead): GPT is its default engine, like the Auditor's
+    if [[ "$LEAD_INSTALLED" == "1" ]] && _engine_partner_blocks "$LEAD_CLAUDE_UNIT"; then
+        warn "${LEAD_UNIT} NOT enabled: the Lead runs on ${LEAD_CLAUDE_UNIT} (mode switch) or its state is not confirmed disabled and stopped (${UNIT_STATE_TXT}); ${LEAD_UNIT} stays as it was."
+    elif [[ "$LEAD_INSTALLED" == "1" && "$LEAD_ENGINE_OK" != "1" ]]; then
+        warn "${LEAD_UNIT} NOT enabled: its Hermes config or the required plugin secretguard is not on (see above); re-run the installer."
+    elif [[ "$LEAD_INSTALLED" == "1" ]]; then
+        systemctl enable "${LEAD_UNIT}.service" --quiet
+        if _hermes_logged_in_at "$(lead_hermes_home)"; then
+            if systemctl restart "${LEAD_UNIT}.service" 2>/dev/null; then
+                ok "${LEAD_UNIT} enabled + started."
+            else
+                warn "${LEAD_UNIT} enabled, but start failed -- check 'journalctl -u ${LEAD_UNIT}'."
+            fi
+        else
+            log "${LEAD_UNIT} enabled -- will start after the ChatGPT login in $(lead_hermes_home) (final notes)."
+        fi
+    fi
+
+    if [[ -n "$RICHARD_BOT_TOKEN" ]] && (( gpt_start )); then
+        # the doctor on GPT: claude-richard stays installed, disabled, for a later `mode claude`
+        _enable_gpt_engine richard claude-richard "$RICHARD_GPT_UNIT"
+    elif [[ -n "$RICHARD_BOT_TOKEN" ]] && _engine_partner_blocks "$RICHARD_GPT_UNIT"; then
+        warn "claude-richard NOT enabled: Richard runs on ${RICHARD_GPT_UNIT} (mode switch) or its state is not confirmed disabled and stopped (${UNIT_STATE_TXT})."
+    elif [[ -n "$RICHARD_BOT_TOKEN" ]]; then
         systemctl enable claude-richard.service --quiet
         if [[ "$oauth_ready" == "yes" ]]; then
-            if systemctl start claude-richard.service 2>/dev/null; then
+            # restart, not start: a Richard already running keeps its old environment (no token file) under start
+            if systemctl restart claude-richard.service 2>/dev/null; then
                 ok "claude-richard enabled + started."
             else
                 warn "claude-richard enabled, but start failed -- check 'journalctl -u claude-richard'."
@@ -4879,6 +7224,8 @@ enable_services() {
     else
         log "claude-richard NOT enabled (no token)."
     fi
+
+    if (( gpt_start )); then _team_gpt_record_mode; fi
 }
 
 # _retire_legacy_gateway -- migrated server: back up and stop claude-gateway.
@@ -4958,6 +7305,11 @@ rollback_to_gateway() {
 # warning: its usage limit stops a working agent for hours several times a day.
 report_claude_plan() {
     local cred=${1:-"${AGENT_HOME}/.claude/.credentials.json"} plan
+    if [[ ! -s "$cred" && $# -eq 0 ]] && _claude_token_env_ok; then
+        # token login (#2068): no .credentials.json, so no plan to read; the value is never looked at
+        ok "Claude account: logged in by the long-lived token in $(claude_token_env_file) (the plan is not readable from it)."
+        return 0
+    fi
     if [[ ! -s "$cred" ]]; then
         warn "Claude account: not logged in yet. After 'claude auth login' check the plan:"
         warn "  sudo -u ${AGENT_USER} jq -r .claudeAiOauth.subscriptionType ${cred}"
@@ -5027,9 +7379,56 @@ _auditor_final_notes() {
         systemctl is-active ${AUDITOR_UNIT} ${AUDITOR_BRIDGE_UNIT}
         sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=$(auditor_hermes_home) $(auditor_hermes_bin) plugins list'
 
-      Model: ${AUDITOR_MODEL_DEFAULT} by default; another one: sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=$(auditor_hermes_home) $(auditor_hermes_bin) model'
+      Model: ${GPT_MODEL_DEFAULT} by default; another one: sudo -u ${AGENT_USER} -H bash -lc 'HERMES_HOME=$(auditor_hermes_home) $(auditor_hermes_bin) model'
       Agents give it tasks: python3 ${GUARD_LIB_DIR}/auditor-ask.py --from jarvis "task"
       Lesson: docs/lesson-auditor.md in the installer repo.
+
+EON
+}
+
+# _lead_final_notes -- the owner's ChatGPT login step for the Lead (Руководитель, only when it is installed).
+# Codex team r6 M-R6-2: the start step depends on which engine of the lead may run: while claude-lead runs (or its
+# state is not confirmed off) hermes-lead is never started by hand (two engines on one bot), the team switch moves it;
+# a primary engine that is not fit to run is not started either; on a TEAM install the installer re-run checks both
+# engines and starts hermes-lead itself.
+_lead_final_notes() {
+    local state="not logged in yet" hh start
+    hh=$(lead_hermes_home)
+    if [[ "$LEAD_INSTALLED" != "1" ]]; then
+        [[ "$LEAD_PRESENT" == "1" ]] || return 0
+        cat <<EON
+  $(printf '%b' "$C_YELLOW")2c.$(printf '%b' "$C_NC") Lead (Руководитель): installed on this server, but its bot token is gone (${hh}/.env):
+      $(_lead_lost_token_text)
+
+EON
+        return 0
+    fi
+    _hermes_logged_in_at "$hh" && state="logged in"
+    if _engine_partner_blocks "$LEAD_CLAUDE_UNIT"; then
+        start="Do NOT start ${LEAD_UNIT} by hand: the Lead runs on ${LEAD_CLAUDE_UNIT} now (team mode claude, the same bot).
+      After the login re-run the installer (it checks both engines of the Lead), then move the whole team with
+      the switch: \`mode gpt\` in the chat, or: sudo bash ${GUARD_LIB_DIR}/agent-mode-switch.sh gpt"
+    elif [[ "$LEAD_ENGINE_OK" != "1" ]]; then
+        start="${LEAD_UNIT} stays off: its Hermes config or the required plugin secretguard is not on (see the warnings
+      above). Fix that, then re-run the installer; do not start ${LEAD_UNIT} by hand."
+    elif dual_engine_wanted; then
+        start="Then re-run the installer: it checks both engines of the Lead and starts ${LEAD_UNIT} (only while
+      ${LEAD_CLAUDE_UNIT} is off). Check: systemctl is-active ${LEAD_UNIT}"
+    else
+        start="Then start and check:
+
+        sudo systemctl restart ${LEAD_UNIT}
+        systemctl is-active ${LEAD_UNIT}"
+    fi
+    cat <<EON
+  $(printf '%b' "$C_YELLOW")2c.$(printf '%b' "$C_NC") Lead (Руководитель, Hermes on GPT by default), ChatGPT login: ${state}. Once, under ${AGENT_USER}:
+
+        $(_hermes_login_cmd "$hh")
+
+      ${start}
+
+      Role: ${hh}/SOUL.md (templates/lead-SOUL.md). Its Claude engine ${LEAD_CLAUDE_UNIT} is the second engine of the
+      TEAM switch (2b). Remove the role: sudo systemctl disable --now ${LEAD_UNIT} ${LEAD_CLAUDE_UNIT}
 
 EON
 }
@@ -5049,7 +7448,7 @@ _richard_unit_word() {
 # _jarvis_no_bot_notes -- the Russian how-to when --solo ran without the Jarvis bot (#1920 a); else nothing.
 _jarvis_no_bot_notes() {
     [[ "$JARVIS_SKIPPED" == "1" ]] || return 0
-    printf '\n\n%bJarvis: бот пока не подключён, служба %s не включена.%b Создай бота у @BotFather (/newbot),\n' \
+    printf '\n\n%bОсновной агент: бот пока не подключён, служба %s не включена.%b Создай бота у @BotFather (/newbot),\n' \
         "$C_YELLOW" "$JARVIS_UNIT" "$C_NC"
     printf '  впиши его строкой TELEGRAM_BOT_TOKEN=<токен> в %s/channel.env\n' "$JARVIS_ENV_DIR"
     printf '  (свой id из @userinfobot в TELEGRAM_ALLOWED_USER_IDS и TELEGRAM_ALLOWED_CHAT_IDS), затем:\n'
@@ -5081,6 +7480,7 @@ Installed on this VPS:
                env: ${JARVIS_ENV_DIR}/channel.env
   - Coder:     $([[ "$CODER_INSTALLED" == "1" ]] && echo "${AGENT_HOME}/.claude-lab/coder/.claude/  (systemd: ${CODER_UNIT}, env: ${CODER_ENV_DIR}/channel.env, bot: @${CODER_BOT_USERNAME:-<fill-in>})" || echo "not installed: intensive stage (its own bot): sudo bash install.sh --stage intensive")
   - Richard:   $([[ "$RICHARD_SKIPPED" == "1" ]] && echo "not installed: --solo without his bot (add: sudo NEUROOTDEL_RICHARD_BOT_TOKEN=<token> bash install.sh --solo)" || echo "${RICHARD_HOME}                       (systemd: claude-richard)")
+  - Lead:      $([[ "$LEAD_INSTALLED" == "1" ]] && echo "$(lead_hermes_home)/  (Руководитель, Hermes on GPT, systemd: ${LEAD_UNIT}, Claude engine: ${LEAD_CLAUDE_UNIT}, bot: @${LEAD_BOT_USERNAME:-<fill-in>}, role: $(lead_hermes_home)/SOUL.md)" || { [[ "$LEAD_PRESENT" == "1" ]] && echo "installed, NOT ready: its bot token is gone (see 2c)"; } || echo "not installed: intensive stage (its own bot): sudo bash install.sh --stage intensive")
   - Auditor:   $([[ "$AUDITOR_INSTALLED" == "1" ]] && echo "$(auditor_hermes_home)/  (Hermes on GPT, systemd: ${AUDITOR_UNIT} + ${AUDITOR_BRIDGE_UNIT}, bot: @${AUDITOR_BOT_USERNAME:-<fill-in>}, role: $(auditor_hermes_home)/SOUL.md)" || echo "not installed: intensive stage (its own bot): sudo bash install.sh --stage intensive")
   - Skills:    ${AGENT_HOME}/.claude-lab/jarvis/.claude/skills/  ($(( ${#SKILLS_FROM_TEMPLATE[@]} + ${#SKILLS_FROM_INSTALLER[@]} )) skills)
   - Login watch: hourly, the agent's own bot tells you when Claude login is lost
@@ -5117,6 +7517,8 @@ $(printf '%b' "$C_BOLD")NEXT STEPS -- these are for the root-Claude agent, not t
         sudo bash install.sh --rollback
 
 $(_auditor_final_notes)
+$(_lead_final_notes)
+$(_dual_engine_final_notes)
 $(_offsite_final_notes)
   $(printf '%b' "$C_YELLOW")3.$(printf '%b' "$C_NC") Smoke-checks:
 
@@ -5130,7 +7532,7 @@ $([[ "$RICHARD_SKIPPED" == "1" ]] || printf '\n        systemctl is-active claud
         ls -la ${SUDOERS_FILE}                    # exists, 0440
         ls ${AGENT_HOME}/.claude-lab/jarvis/.claude/skills/ | wc -l   # $(( ${#SKILLS_FROM_TEMPLATE[@]} + ${#SKILLS_FROM_INSTALLER[@]} ))${sp_check_line}
 
-  $(printf '%b' "$C_YELLOW")4.$(printf '%b' "$C_NC") Group watch (status: ${GROUP_WATCH_STATUS:-off}). Jarvis does not see group messages by itself;
+  $(printf '%b' "$C_YELLOW")4.$(printf '%b' "$C_NC") Group watch (status: ${GROUP_WATCH_STATUS:-off}). The main agent does not see group messages by itself;
       with a Telegram user-account chip on this server, turn it on for a group (its id also goes into
       TELEGRAM_ALLOWED_CHAT_IDS of ${JARVIS_ENV_DIR}/channel.env):
 
@@ -5138,8 +7540,8 @@ $([[ "$RICHARD_SKIPPED" == "1" ]] || printf '\n        systemctl is-active claud
         # every human message wakes it only with NEUROOTDEL_GROUP_WATCH_ALL_HUMAN=1 (default: tag/reply/name)
         # stop: sudo touch /var/lib/${AGENT_USER}-group-watch/main/STOP && sudo systemctl disable --now ${AGENT_USER}-group-watch@main
 
-  $(printf '%b' "$C_YELLOW")5.$(printf '%b' "$C_NC") Student talks to Jarvis in Telegram: ${jarvis_label}
-$([[ "$RICHARD_SKIPPED" == "1" ]] || printf '      If Jarvis dies, the student messages Richard:  %s\n' "$richard_label")
+  $(printf '%b' "$C_YELLOW")5.$(printf '%b' "$C_NC") Student talks to the main agent in Telegram: ${jarvis_label} (it asks for its name at the first meeting)
+$([[ "$RICHARD_SKIPPED" == "1" ]] || printf '      If the main agent dies, the student messages the doctor:  %s\n' "$richard_label")
 
   $(printf '%b' "$C_YELLOW")6.$(printf '%b' "$C_NC") End-of-stage check (stage: ${STAGE:-workshop}), runs below now and any time later,
       after the logins of steps 1-2 run it again, every line must be ✅:
@@ -5160,16 +7562,98 @@ parse_args() {
             --solo) SOLO=1 ;;
             --azv-owner-rules) AZV_OWNER_RULES_ONLY=1 ;;
             --update) UPDATE_MODE=1; SOLO=1 ;;
+            --profile)
+                [[ $# -ge 2 ]] || die "--profile needs a value: default or gpt-only."
+                PROFILE="$2"; shift ;;
+            --profile=*) PROFILE="${1#--profile=}" ;;
+            --uninstall) GPT_UNINSTALL=1 ;;
             --stage)
                 [[ $# -ge 2 ]] || die "--stage needs a value: workshop or intensive."
                 STAGE_ARG="$2"; shift ;;
             --stage=*) STAGE_ARG="${1#--stage=}"; [[ -n "$STAGE_ARG" ]] || die "--stage needs a value: workshop or intensive." ;;
+            --tariff)
+                [[ $# -ge 2 ]] || die "--tariff needs a value: SOLO, TEAM or AGENCY."
+                AZV_TARIFF_ARG="$2"; shift ;;
+            --tariff=*) AZV_TARIFF_ARG="${1#--tariff=}" ;;
+            --roles)
+                [[ $# -ge 2 ]] || die "--roles needs a value, e.g. --roles lead,richard (roles: ${TEAM_ROLE_NAMES[*]})."
+                ROLES_ARG="$2"; shift ;;
+            --roles=*) ROLES_ARG="${1#--roles=}"
+                [[ -n "$ROLES_ARG" ]] || die "--roles needs a value, e.g. --roles lead,richard (roles: ${TEAM_ROLE_NAMES[*]})." ;;
             *) warn "Unknown argument ignored: $1" ;;
         esac
         shift
     done
     [[ -z "$STAGE_ARG" || "$STAGE_ARG" == workshop || "$STAGE_ARG" == intensive ]] \
         || die "--stage must be workshop or intensive (got: ${STAGE_ARG:-<empty>})."
+    [[ "$AZV_TARIFF_ARG" == SOLO || "$AZV_TARIFF_ARG" == TEAM || "$AZV_TARIFF_ARG" == AGENCY ]] \
+        || die "--tariff must be SOLO, TEAM or AGENCY (got: ${AZV_TARIFF_ARG:-<empty>})."
+    [[ "$PROFILE" == default || "$PROFILE" == gpt-only ]] \
+        || die "--profile must be default or gpt-only (got: ${PROFILE:-<empty>})."
+    # --uninstall alone: the marker says which profile this server has
+    # (no marker at all: an uninstall that already ran, "nothing to do"; a marker of another kind is refused below)
+    if [[ "$GPT_UNINSTALL" == 1 && "$PROFILE" == default ]]; then
+        local mk first
+        mk=$(_marker_kind "${GUARD_LIB_DIR}/profile") \
+            || die "${GUARD_LIB_DIR}/profile cannot be checked: nothing was changed."
+        if [[ "$mk" == absent ]]; then
+            PROFILE=gpt-only
+        elif [[ "$mk" == file ]]; then
+            first=$(head -n 1 "${GUARD_LIB_DIR}/profile") || die "Could not read ${GUARD_LIB_DIR}/profile: nothing was changed."
+            [[ "$first" != gpt-only ]] || PROFILE=gpt-only
+        fi
+    fi
+    [[ "$GPT_UNINSTALL" != 1 || "$PROFILE" == gpt-only ]] || die "--uninstall works only with --profile gpt-only."
+    if [[ "$PROFILE" == gpt-only && ( "$SOLO" == 1 || "$UPDATE_MODE" == 1 || "$AZV_OWNER_RULES_ONLY" == 1 || -n "$STAGE_ARG" ) ]]; then
+        die "--profile gpt-only does not combine with --solo, --update, --azv-owner-rules or --stage."
+    fi
+    # #2068 decision 2: a role selection is a TEAM install choice; gpt-only has its fixed set (agent + doctor), an
+    # update keeps the roles recorded on the server
+    if [[ -n "$ROLES_ARG" || -n "$(env_value ROLES)" ]]; then
+        [[ "$PROFILE" != gpt-only ]] \
+            || die "--roles (NEUROOTDEL_ROLES) is for the TEAM install; the gpt-only profile always installs its agent and the server doctor. Nothing was changed."
+        [[ "$UPDATE_MODE" != 1 && "$AZV_OWNER_RULES_ONLY" != 1 ]] \
+            || die "--roles (NEUROOTDEL_ROLES) does not combine with --update or --azv-owner-rules: they keep the roles recorded on this server. Add roles with: sudo bash install.sh --roles <list>. Nothing was changed."
+    fi
+}
+
+# --- gpt-only profile: checks that must run before anything is installed or changed ---------------------------------------
+# _gpt_py -- the interpreter of lib/gpt_ownership.py (GPT_PYTHON overrides it, for the tests).
+_gpt_py() { printf '%s' "${GPT_PYTHON:-python3}"; }
+_gpt_python_ok() {
+    local py; py=$(_gpt_py)
+    command -v "$py" >/dev/null 2>&1 || return 1
+    "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
+}
+_gpt_python_msg() { printf 'Python 3.8 or newer is needed (%s): nothing was changed. Install it (apt install python3) and run the installer again.' "$(_gpt_py)"; }
+# _marker_kind <path> -- absent | file | other; rc 2 (and a message) when the path cannot be checked: a failing check is never "absent"
+_marker_kind() {
+    local out rc=0
+    out=$(LC_ALL=C stat -c %F -- "$1" 2>&1) || rc=$?
+    if [[ "$rc" == 0 ]]; then
+        case "$out" in "regular file"|"regular empty file") echo file ;; *) echo other ;; esac
+        return 0
+    fi
+    if [[ "$out" == *"No such file or directory"* ]]; then echo absent; return 0; fi
+    printf 'Cannot check %s: %s\n' "$1" "$out" >&2
+    return 2
+}
+
+# profile_guard -- the profile of a server changes only through the installer, on purpose: a server installed with
+# gpt-only (marker <lib dir>/profile) is not touched by a default run, which would put the Claude stack on it.
+profile_guard() {
+    local have="" kind
+    kind=$(_marker_kind "${GUARD_LIB_DIR}/profile") \
+        || die "${GUARD_LIB_DIR}/profile cannot be checked: the profile of this server is unknown, nothing was changed."
+    case "$kind" in
+        absent) ;;
+        file) have=$(head -n 1 "${GUARD_LIB_DIR}/profile") \
+                || die "Could not read ${GUARD_LIB_DIR}/profile: the profile of this server cannot be read, nothing was changed." ;;
+        *) die "${GUARD_LIB_DIR}/profile is not a plain file: the profile of this server cannot be read, nothing was changed." ;;
+    esac
+    if [[ "$have" == gpt-only && "$PROFILE" != gpt-only ]]; then
+        die "This server is installed with the gpt-only profile (no Claude). To change it: sudo bash install.sh --profile gpt-only --uninstall first."
+    fi
 }
 
 # azv_refresh_correction_hooks -- installed «Агент за вечер»: the two correction hooks of this
@@ -5255,8 +7739,94 @@ UPDATE_RICHARD_DIR="${RICHARD_HOME}"
 # _update_units -- the agent units this install may have.
 # cron too: its memory jobs (rotate, trim) and the guard must not write or restart anything between
 # the two snapshots (crontab(1) itself works without the daemon).
+# Codex team r5 (update / rollback): every engine unit of the team is here, both engines of every role, so the copy
+# holds them together with the readiness state (_update_roots) and the update stops and starts them alike.
 _update_units() {
-    printf '%s\n' "$JARVIS_UNIT" "$CODER_UNIT" claude-richard "$AUDITOR_UNIT" "$AUDITOR_BRIDGE_UNIT" cron
+    printf '%s\n' "$JARVIS_UNIT" "$CODER_UNIT" claude-richard "$AUDITOR_UNIT" "$AUDITOR_BRIDGE_UNIT" "$AUDITOR_CLAUDE_UNIT" \
+        "$MAIN_GPT_UNIT" "$CODER_GPT_UNIT" "$RICHARD_GPT_UNIT" "$LEAD_UNIT" "$LEAD_CLAUDE_UNIT" cron
+}
+# _update_ready_roots -- the readiness state of the TEAM switch (Codex team r5 section 5): ready stamps, not-ready
+# markers, the TEAM-preparation state, the mode file and the stored per-role result. In the copy together with the
+# units, so a rollback puts back units and readiness of the same version (with or without READY_TAG). Every copy of
+# the stored result is in it (Codex team r6 M-R6-1: the one next to a moved licence dir is what the switch reads).
+_update_ready_roots() {
+    printf '%s\n' "$(_engine_ready_dir)" "$(_engine_marker_dir)" "$(_team_prep_file)" \
+        "${AZV_MODE_FILE:-/var/lib/${AGENT_USER}-mode/mode}"
+    _de_status_files
+}
+# _se_switch_accepts <unit> [unit dir] [skip the TEAM-preparation state: 1] -- rc 0 when lib/agent-mode-switch.sh
+# would take this second engine as ready: its unit file is there, no not-ready marker, a tagged unit has its stamp,
+# the stored status the switch reads (_de_status_switch_file, Codex team r7 M-R7-1) does not say incomplete and no
+# TEAM-preparation state is there (unless skipped: the engine's own layers only).
+_se_switch_accepts() {
+    local u=$1 f="${2:-/etc/systemd/system}/${1}.service"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    [[ ! -e "$(_engine_marker_dir)/${u}" && ! -L "$(_engine_marker_dir)/${u}" ]] || return 1
+    if grep -qxF -- "$SE_READY_TAG" "$f" 2>/dev/null; then
+        [[ -f "$(_engine_ready_dir)/${u}" && ! -L "$(_engine_ready_dir)/${u}" ]] || return 1
+    fi
+    ! _de_status_says_incomplete "$u" || return 1
+    [[ "${3:-0}" == 1 ]] && return 0
+    [[ ! -e "$(_team_prep_file)" && ! -L "$(_team_prep_file)" ]]
+}
+# _update_accepted_units [skip the TEAM-preparation state: 1] -- the second engines the switch would take now (one
+# per line)
+_update_accepted_units() {
+    local r u
+    for r in "${SECOND_ENGINE_ROLES[@]}"; do
+        u=$(second_engine_unit "$r")
+        _se_switch_accepts "$u" "$UPDATE_SYSTEMD_DIR" "${1:-0}" && printf '%s\n' "$u"
+    done
+    return 0
+}
+# _team_prep_is_preparing -- the TEAM-preparation state says state=preparing: the one team_prep_begin wrote for a run
+# that then stopped before install_second_engines rewrote it (incomplete / status-not-written) or team_prep_finish
+# removed it. It names no engine as not ready by itself, so a rollback after such a run takes the engines' own layers
+# (marker, stamp, stored status) as what the update found (Codex team r6 review: an update that died in, say,
+# install_jarvis is rolled back to a usable switch, as before team_prep_begin existed).
+_team_prep_is_preparing() {
+    local f
+    f=$(_team_prep_file)
+    [[ -f "$f" && ! -L "$f" ]] && [[ "$(head -n 1 -- "$f" 2>/dev/null)" == state=preparing ]]
+}
+# _update_rollback_reblock <accepted before the rollback> -- Codex team r5 section 5: a rollback puts back the units
+# and the readiness state of the copy, which may make an engine look MORE ready than the update just found it (a
+# stamp back, a marker gone, a TEAM-preparation state gone, an untagged unit back over a tagged one without stamp).
+# Such an engine is blocked again (its not-ready marker, which every switch since the marker honours, and the
+# TEAM-preparation state state=rollback) until the installer has checked it again. Nothing is ever unblocked here.
+# Codex team r6 M-R6-1: the ready stamp the copy brought back goes too (a third layer: a tagged unit without its stamp
+# is refused), and the result is CHECKED: rc 1 (and no "blocked" line) when the switch would still take one of them.
+_update_rollback_reblock() {
+    local before=$1 u l
+    local -a again=() keep=() still=()
+    _de_status_copies_note
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        grep -qxF -- "$u" <<<"$before" || again+=("$u")
+    done < <(_update_accepted_units)
+    (( ${#again[@]} )) || return 0
+    if [[ -f "$(_team_prep_file)" && ! -L "$(_team_prep_file)" ]]; then
+        while IFS= read -r l; do
+            [[ "$l" =~ ^unit=([A-Za-z0-9._@-]{1,64})$ ]] && keep+=("${BASH_REMATCH[1]}")
+        done < "$(_team_prep_file)"
+    fi
+    for u in "${again[@]}"; do
+        _engine_mark_not_ready "$u" "unit=${u} state=rollback (the update rollback put back an older readiness; re-run the installer to check it again)" \
+            || warn "Could not write the not-ready marker of ${u}."
+    done
+    _team_prep_set rollback "${keep[@]}" "${again[@]}" \
+        || warn "Could not write $(_team_prep_file)."
+    for u in "${again[@]}"; do
+        _engine_unstamp_ready "$u" || warn "Could not remove the ready stamp of ${u}."
+    done
+    for u in "${again[@]}"; do
+        _se_switch_accepts "$u" "$UPDATE_SYSTEMD_DIR" && still+=("$u")
+    done
+    if (( ${#still[@]} )); then
+        err "Откат вернул прежнее состояние готовности движков ${again[*]}, но переключение режима НЕ удалось заблокировать для ${still[*]}: ни отметка неготовности ($(_engine_marker_dir)), ни состояние подготовки ($(_team_prep_file)) не записались, отметка готовности ($(_engine_ready_dir)) не удалилась. Не переключай режим (mode gpt / mode claude): исправь эти папки (root, запись) и проверь установщиком: sudo bash ${UPDATE_SCRIPT_PATH} --update. Напиши куратору."
+        return 1
+    fi
+    warn "Откат вернул прежнее состояние готовности движков ${again[*]}: переключение режима (mode gpt / mode claude) заблокировано, пока установщик не проверит их снова (sudo bash ${UPDATE_SCRIPT_PATH} --update)."
 }
 
 # _update_unit_running <unit> -- active, or on its way (activating / reloading) = running.
@@ -5272,14 +7842,18 @@ _update_roots() {
     local p u
     for p in "${AGENT_HOME}/.claude" "${AGENT_HOME}/.claude-lab" "${AGENT_HOME}/.claude.json" \
             "${AGENT_HOME}/.bashrc" "${AGENT_HOME}/.profile" "$GUARD_LIB_DIR" "$CONFIG_ROOT" \
-            "$AZV_STAGE_DIR" "$SUDOERS_FILE" "$APT_WRAPPER_BIN" "$VERIFY_BIN" "$OFFSITE_SETUP_BIN" \
+            "$AZV_STAGE_DIR" "$AZV_LICENSE_DIR" "$SUDOERS_FILE" "$APT_WRAPPER_BIN" "$VERIFY_BIN" "$OFFSITE_SETUP_BIN" \
             "${UPDATE_RICHARD_DIR}/.env" "${UPDATE_RICHARD_DIR}/DOCTOR.md" "${UPDATE_RICHARD_DIR}/launch" \
-            "${UPDATE_CRONTAB_DIR}/${AGENT_USER}" "${UPDATE_SYSTEMD_DIR}/${AUDITOR_UNIT}.service.d"; do
+            "${UPDATE_CRONTAB_DIR}/${AGENT_USER}" "${UPDATE_SYSTEMD_DIR}/${AUDITOR_UNIT}.service.d" \
+            "${UPDATE_SYSTEMD_DIR}/${AUDITOR_CLAUDE_UNIT}.service.d"; do
         [[ -e "$p" || -L "$p" ]] && printf '%s\n' "$p"
     done
     while IFS= read -r u; do
         [[ -e "${UPDATE_SYSTEMD_DIR}/${u}.service" ]] && printf '%s\n' "${UPDATE_SYSTEMD_DIR}/${u}.service"
     done < <(_update_units)
+    while IFS= read -r p; do
+        [[ -e "$p" || -L "$p" ]] && printf '%s\n' "$p"
+    done < <(_update_ready_roots)
     for p in "${UPDATE_CRON_DIR}/${AGENT_USER}"-* "${UPDATE_SYSTEMD_DIR}/${AGENT_USER}"-*.service; do
         [[ -e "$p" ]] && printf '%s\n' "$p"
     done
@@ -5293,8 +7867,9 @@ _update_config() {
     src+=("$INSTALLER_ROOT" "$AZV_STAGE_DIR")
     [[ -n "$TEMPLATE_CLONE_DIR" && -d "$TEMPLATE_CLONE_DIR" ]] && src+=("$TEMPLATE_CLONE_DIR")
     UPD_ROOTS="$roots_json" UPD_DIR="$UPDATE_DIR" UPD_STAGE="$AZV_STAGE_DIR" UPD_AZV="$AZV_AGENT_DIR" \
-    UPD_MANAGED="$(printf '%s\n' "$GUARD_LIB_DIR" "$AZV_STAGE_DIR" "${ws}/dashi-plugin-claude-code" \
+    UPD_MANAGED="$(printf '%s\n' "$GUARD_LIB_DIR" "$AZV_STAGE_DIR" "$AZV_LICENSE_DIR" "${ws}/dashi-plugin-claude-code" \
         "${AGENT_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code" "${AGENT_HOME}/.claude/plugins" \
+        "${AGENT_HOME}/.claude-lab/lead/.claude/dashi-plugin-claude-code" "$(_update_ready_roots)" \
         "${AGENT_HOME}/.claude.json" "$APT_WRAPPER_BIN" "$VERIFY_BIN" "$OFFSITE_SETUP_BIN" \
         "${AGENT_HOME}/.claude-lab/shared/state/agents-reset")" \
     UPD_TAG="$INSTALL_TAG" UPD_SOURCES="$(printf '%s\n' "${src[@]}")" python3 - "$1" <<'PY'
@@ -5337,6 +7912,10 @@ _update_lock() {
     exec {UPDATE_LOCK_FD}>"$(dirname "$UPDATE_LAST_FILE")/update.lock" \
         || die "Не удалось взять замок обновления. Напиши куратору."
     flock -n "$UPDATE_LOCK_FD" || die "Обновление или откат уже идёт. Дождись конца и запусти снова."
+    azv_state_lock   # and no mode switch or activation meanwhile (M2)
+    # both --update and --update-rollback start the Claude units again (was-active): never on a server switched
+    # to the GPT engine (Codex r2 H-R2-4: the shared lock alone does not look at the mode)
+    azv_mode_guard
 }
 
 # update_prepare -- checks this is an installed «Агент за вечер», stops the agent and copies every
@@ -5349,9 +7928,18 @@ update_prepare() {
         || die "Не найден ${JARVIS_ENV_DIR}/channel.env: агент на этом сервере не установлен до конца. Напиши куратору."
     [[ -n "$(env_value AZV_KEY)" ]] \
         || die "Нужен твой личный ключ, тот же, что при установке: sudo NEUROOTDEL_AZV_KEY=<ключ> bash ${UPDATE_SCRIPT_PATH} --update"
-    local helper="${INSTALLER_ROOT}/lib/azv-update.py" u n
+    local helper="${INSTALLER_ROOT}/lib/azv-update.py" u n need
     [[ -f "$helper" ]] || die "${helper} missing -- the installer copy is incomplete. Download it again."
-    _update_lock
+    _update_lock   # takes the state lock and refuses a server switched to GPT (azv_mode_guard)
+    # Under the lock (M2), before anything is copied or stopped (#2068): the receipt on this server must be the
+    # signed one of this installation's key, and it must already cover what the update keeps here (H5: an
+    # intensive profile with Coder/Auditor needs TEAM). No receipt yet (r29): the activation of this run brings
+    # one and is checked against the same need. Whether a receipt is there is decided by AZV_LICENSE_CHECK AFTER
+    # it finished an interrupted licence write (H-R2-5): a receipt that recovery brings back must cover the need.
+    # A receipt of the format before key.sha256 passes without the key binding: the activation of this run binds it.
+    need=$(azv_requested_need)
+    AZV_LICENSE_CHECK "$need" --missing-ok --legacy-ok \
+        || die "Квитанция тарифа на сервере не покрывает ${need} (Coder/Auditor остаются после обновления), изменена или чужая: обновление не начинал, ничего не менял."
     # No questions: everything is kept from this server (owner, bot, names, models, stage).
     export NEUROOTDEL_NONINTERACTIVE=1
     install -d -m 0700 "$UPDATE_BACKUP_ROOT"
@@ -5416,6 +8004,15 @@ update_check() {
     chmod 0600 "${UPDATE_DIR}"/*
 }
 
+# _update_refresh_after <file>... -- Codex team r7 H-R7-1: team_prep_finish runs after update_check (the services must
+# be on first), so the TEAM-preparation state it removes or rewrites is recorded again as the update left it; without
+# that the rollback would find it "changed since" and not put back the state from before the update.
+_update_refresh_after() {
+    [[ -n "$UPDATE_DIR" && -f "${UPDATE_DIR}/azv-update.py" ]] || return 0
+    python3 "${UPDATE_DIR}/azv-update.py" refresh "$UPDATE_DIR" "$@" >/dev/null \
+        || warn "Не удалось записать в ${UPDATE_DIR} итоговое состояние $*: откат этого обновления может не вернуть его прежнее состояние (после отката проверь: sudo bash ${UPDATE_SCRIPT_PATH} --update)."
+}
+
 # update_finish -- after enable_services: what ran before runs again, one result line + the rollback.
 update_finish() {
     local line="$UPDATE_CHECK_LINE" problems soul
@@ -5455,7 +8052,7 @@ _update_abort() {
 # update_rollback [dir] -- back to the copy (default: the last update). Only what the update changed
 # is put back and only what it added and nobody touched since is removed; the rest stays as it is now.
 update_rollback() {
-    local dir="${1:-}" u line base f
+    local dir="${1:-}" u line base f accepted reblocked skip_prep
     [[ "$UPDATE_REQUIRE_ROOT" != "1" || $EUID -eq 0 ]] || die "Run as root: sudo bash ${UPDATE_SCRIPT_PATH} --update-rollback"
     [[ -n "$dir" ]] || dir=$(cat "$UPDATE_LAST_FILE" 2>/dev/null) || true
     [[ -n "$dir" && -f "${dir}/files.tgz" && -f "${dir}/azv-update.py" ]] \
@@ -5479,12 +8076,25 @@ update_rollback() {
             die "Не удалось остановить ${u}, откат не начинал. Напиши куратору."
         fi
     done < <(_update_units)
+    # the baseline: what the switch would take now; a TEAM-preparation state of an update that stopped before it
+    # checked any engine (state=preparing) is no finding about one engine, so it is left out of the baseline (the
+    # re-block check after the rollback still counts it)
+    skip_prep=0
+    _team_prep_is_preparing && skip_prep=1
+    accepted=$(_update_accepted_units "$skip_prep")
     if ! line=$(python3 "${dir}/azv-update.py" rollback "$dir"); then
+        reblocked=1
+        _update_rollback_reblock "$accepted" || reblocked=0
         _update_start_units "$dir"
+        (( reblocked )) || die "Откат не прошёл (что менялось, не записано или ошибка выше), копия цела: ${dir}. Переключение режима НЕ заблокировано (см. выше): не переключай режим. Агент запущен как был. Напиши куратору."
         die "Откат не прошёл (что менялось, не записано или ошибка выше), копия цела: ${dir}. Агент запущен как был. Напиши куратору."
     fi
+    # Codex team r6 M-R6-1: no "done" when an engine the rollback made more ready could not be blocked again
+    reblocked=1
+    _update_rollback_reblock "$accepted" || reblocked=0
     systemctl daemon-reload 2>/dev/null || true
     _update_start_units "$dir"
+    (( reblocked )) || die "Файлы откачены (${line}), но переключение режима НЕ заблокировано (см. выше): не переключай режим, сначала sudo bash ${UPDATE_SCRIPT_PATH} --update. Агент работает как до обновления."
     ok "Откат готов (${line}). Агент работает как до обновления."
 }
 
@@ -5505,7 +8115,47 @@ run_stage_verify() {
     fi
 }
 
+# solo_gpt_guard <args...> -- the SOLO GPT artifact is the gpt-only profile and nothing else: it refuses the default
+# profile, every flag of the team/agency stack, and any environment variable that would switch such a part on or point
+# the installer at another template tree. Runs before anything else; a normal build (SOLO_GPT_BUILD=0) skips it.
+solo_gpt_guard() {
+    local a v
+    [[ "$SOLO_GPT_BUILD" == 1 ]] || return 0
+    while (($#)); do
+        a=$1
+        case "$a" in
+            --profile)      shift; v=${1:-}; [[ "$v" == gpt-only ]] || die "SOLO GPT build: only --profile gpt-only exists here (got '${v}')." ;;
+            --profile=*)    [[ "${a#--profile=}" == gpt-only ]] || die "SOLO GPT build: only --profile gpt-only exists here (got '${a#--profile=}')." ;;
+            --uninstall)    ;;
+            *) die "SOLO GPT build: '${a}' is not available (this artifact installs the SOLO gpt-only agent only)." ;;
+        esac
+        shift
+    done
+    while IFS= read -r v; do
+        v=${v%%=*}
+        case "$v" in
+            NEUROOTDEL_TEMPLATES_DIR|NEUROOTDEL_INSTALLER_ROOT|EDGELAB_TEMPLATES_DIR|EDGELAB_INSTALLER_ROOT|\
+            NEUROOTDEL_INSTALL_REF|NEUROOTDEL_PLUGIN_COMMIT|NEUROOTDEL_STAGE|NEUROOTDEL_SUPERVISOR_TG_ID|NEUROOTDEL_AZV_*|\
+            NEUROOTDEL_CODER_*|NEUROOTDEL_GROUP_WATCH_*|NEUROOTDEL_COMMAND_TRUSTED_IDS|NEUROOTDEL_TEAM*|NEUROOTDEL_AGENCY*|\
+            EDGELAB_STAGE|EDGELAB_SUPERVISOR_TG_ID|EDGELAB_AZV_*|EDGELAB_CODER_*|EDGELAB_GROUP_WATCH_*|EDGELAB_TEAM*|EDGELAB_AGENCY*)
+                die "SOLO GPT build: the environment variable ${v} would enable parts outside the SOLO tier; unset it." ;;
+        esac
+    done < <(compgen -e)
+}
+
+# solo_gpt_license -- SOLO GPT artifact only: the purchase check (hook point SOLO_LICENSE_CHECK in lib/solo-gpt-license.sh;
+# the real check is server-side and replaces that file). Not asked for --uninstall.
+solo_gpt_license() {
+    [[ "$SOLO_GPT_BUILD" == 1 && "$GPT_UNINSTALL" != 1 ]] || return 0
+    [[ -f "${INSTALLER_ROOT}/lib/solo-gpt-license.sh" ]] || die "SOLO GPT build: lib/solo-gpt-license.sh is missing."
+    # shellcheck disable=SC1091
+    source "${INSTALLER_ROOT}/lib/solo-gpt-license.sh"
+    SOLO_LICENSE_CHECK || die "SOLO GPT build: the licence check did not pass; nothing was installed."
+}
+
 main() {
+    solo_gpt_guard "$@"
+    if [[ "$SOLO_GPT_BUILD" == 1 ]]; then set -- --profile gpt-only "$@"; fi
     if [[ "${1:-}" == "--rollback" ]]; then
         rollback_to_gateway
         return 0
@@ -5515,12 +8165,34 @@ main() {
         return 0
     fi
     parse_args "$@"
+    profile_guard
+    if [[ "$PROFILE" == gpt-only ]]; then
+        # before the first change of any kind (preflight installs git and clones): the Python of the ownership module
+        local need_py=1 mk0
+        if [[ "$GPT_UNINSTALL" == 1 ]]; then
+            mk0=$(_marker_kind "${GUARD_LIB_DIR}/profile") || die "${GUARD_LIB_DIR}/profile cannot be checked: nothing was changed."
+            # an interrupted uninstall leaves its plan journal next to the lib dir (lib/gpt-only-profile.sh, _gpt_journal): Python is needed
+            [[ "$mk0" == file || -e "$(dirname -- "$GUARD_LIB_DIR")/.$(basename -- "$GUARD_LIB_DIR").gpt-uninstall-plan" ]] || need_py=0
+        fi
+        if [[ "$need_py" == 1 ]]; then _gpt_python_ok || die "$(_gpt_python_msg)"; fi
+        preflight
+        solo_gpt_license
+        # shellcheck disable=SC1091
+        source "${INSTALLER_ROOT}/lib/gpt-only-profile.sh"
+        gpt_only_main
+        return 0
+    fi
     if [[ "$AZV_OWNER_RULES_ONLY" == "1" ]]; then
         preflight
         azv_owner_rules_only
         return 0
     fi
 
+    # #2068 decision 2: the chosen roles, checked before anything is installed or changed
+    resolve_team_roles
+    solo_doctor_guard
+    team_mem_preflight
+    azv_engine_guard
     banner
     preflight
     if [[ "$UPDATE_MODE" == "1" ]]; then
@@ -5538,6 +8210,10 @@ main() {
     install_bun
     collect_inputs
     resolve_role_settings
+    azv_tariff_gate
+    # Codex team r6 H-R6-1: the switch is blocked from before the first engine change of the team until
+    # team_prep_finish below (an interrupted run, a failed lead engine or failed hooks leave it blocked)
+    team_prep_begin
     install_jarvis
     install_coder
     install_richard
@@ -5545,6 +8221,7 @@ main() {
     install_skills
     if [[ "$SOLO" == "1" ]]; then
         azv_install_payload
+        install_skills_index
     fi
     if [[ "$SOLO" == "1" ]]; then
         disable_superpowers || warn "Superpowers is not switched off everywhere -- see the warnings above."
@@ -5556,12 +8233,19 @@ main() {
     install_guard
     install_group_watch
     install_auditor
-    setup_agent_hooks || die "Hooks are not all on; fix the warnings above and re-run the installer."
-    install_team_refs || die "Team references are not all in place; fix the warnings above and re-run the installer."
+    install_lead
+    install_second_engines
+    setup_agent_hooks || die "Hooks are not all on; fix the warnings above and re-run the installer.$(team_prep_note)"
+    install_team_refs || die "Team references are not all in place; fix the warnings above and re-run the installer.$(team_prep_note)"
     if [[ "$UPDATE_MODE" == "1" ]]; then
         update_check
     fi
     enable_services
+    # Codex team r7 H-R7-1: the switch opens only after the services of every role are enabled (checked in systemd)
+    team_prep_finish
+    if [[ "$UPDATE_MODE" == "1" ]]; then
+        _update_refresh_after "$(_team_prep_file)"
+    fi
     if [[ "$UPDATE_MODE" == "1" ]]; then
         run_stage_verify
         update_finish

@@ -127,6 +127,28 @@ echo "new decision" >>"$H/.claude-lab/jarvis/.claude/core/rules.md"; copy
 check "changed: new commit pushed"      test "$(remote_head)" != "$H1"
 check "changed: fast-forward only"      git --git-dir="$BARE" merge-base --is-ancestor "$H1" "$(remote_head)"
 
+# --- #2068 G5: the GPT (Hermes) roles and the owner's business profile -----------------------------
+mkhome
+L="$H/.hermes-lead"
+mkdir -p "$L/memories" "$L/skills/meta/onboarding" "$L/skills/productivity/docx/assets" "$L/skills-archive/x/y" "$H/business"
+echo "lead soul" >"$L/SOUL.md"; echo "lead mem" >"$L/memories/MEMORY.md"; echo rules >"$L/AGENTS.md"
+echo "- open: price list" >"$L/handoff.md"; echo "- 17.12 decided" >"$L/decisions.md"
+echo "onb" >"$L/skills/meta/onboarding/SKILL.md"; echo "docx" >"$L/skills/productivity/docx/SKILL.md"
+printf 'BIN\x00\x01' >"$L/skills/productivity/docx/assets/font.ttf"
+echo "arch" >"$L/skills-archive/x/y/SKILL.md"
+echo "TELEGRAM_BOT_TOKEN=x" >"$L/.env"; echo '{"credential_pool":{}}' >"$L/auth.json"
+echo "# profile" >"$H/business/PROFILE.md"
+printf 'PK\x03\x04\x00\x00' >"$H/business/price-list.xlsx"
+copy
+check "G5 copy with Hermes roles: exit 0 (a binary skill asset does not stop it)" test "$RC" -eq 0
+for f in memories/MEMORY.md SOUL.md AGENTS.md handoff.md decisions.md skills/meta/onboarding/SKILL.md skills/productivity/docx/SKILL.md; do
+    check "G5 copied: .hermes-lead/$f" grep -qx "home/.hermes-lead/$f" <<<"$(remote_files)"
+done
+check "G5 copied: business/PROFILE.md"    grep -qx 'home/business/PROFILE.md' <<<"$(remote_files)"
+check "G5 not copied: lead .env, auth.json" not grep -qE '\.hermes-lead/(\.env|auth\.json)' <<<"$(remote_files)"
+check "G5 not copied: skill assets, skills-archive" not grep -qE 'font\.ttf|skills-archive' <<<"$(remote_files)"
+check "G5 not copied: the owner's office files in business/" not grep -q 'price-list.xlsx' <<<"$(remote_files)"
+
 # --- gate: fail closed -------------------------------------------------------------------------
 mkhome; copy; H1=$(remote_head)
 printf 'data\x00\x01' >"$H/.claude-lab/jarvis/.claude/core/blob.bin"; copy

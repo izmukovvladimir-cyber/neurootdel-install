@@ -1,0 +1,38 @@
+# Auditor, Claude engine: the second engine of the Auditor in a TEAM install (#2068). A Telegram channel like
+# channel-coder, on the Auditor's OWN Claude config dir (CLAUDE_CONFIG_DIR: its own login, settings and session
+# state, never the shared ~/.claude of the other agents) and read-only at the kernel level like hermes-auditor
+# (drop-in claude-auditor.service.d/10-readonly.conf). Installed by neurootdel-install DISABLED:
+# lib/agent-mode-switch.sh enables it when the team goes to Claude and disables it again on the way back.
+# Stop: sudo systemctl disable --now claude-auditor
+[Unit]
+Description=Auditor -- Telegram channel (Telegram -> Claude Code, read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# claude needs a TTY, so it lives in a detached tmux session (dedicated socket).
+Type=forking
+User={{USER}}
+Group={{USER}}
+WorkingDirectory={{PLUGIN_DIR}}
+EnvironmentFile={{ENV_FILE}}
+Environment=HOME={{HOME}}
+Environment=CLAUDE_CONFIG_DIR={{CLAUDE_DIR}}
+# the CLI's own update would write outside the read-only tree
+Environment=DISABLE_AUTOUPDATER=1
+Environment=PATH={{HOME}}/.bun/bin:{{HOME}}/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+# Exactly one MCP server, the channel's (Codex team r3 H2): --strict-mcp-config takes MCP servers ONLY from the
+# root-owned {{MCP_CONFIG}} (the verified dashi-channel entry of the plugin's config); claude.ai connectors are off.
+Environment=ENABLE_CLAUDEAI_MCP_SERVERS=false
+# channel-start.sh sets TELEGRAM_EXPECTED_BOT_ID from the token, then tmux.
+ExecStart=/bin/bash {{START_SCRIPT}} claude-auditor claude --model {{MODEL}} --strict-mcp-config --mcp-config {{MCP_CONFIG}} --dangerously-skip-permissions --dangerously-load-development-channels server:dashi-channel
+# Walks the start-up prompts (imports, dev-channel warning, bypass mode).
+ExecStartPost=/bin/bash {{CONFIRM_SCRIPT}} claude-auditor
+TimeoutStartSec=120
+ExecStop=/usr/bin/tmux -L claude-auditor kill-server
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

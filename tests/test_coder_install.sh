@@ -280,16 +280,16 @@ CODER_INSTALLED=1
 OUT=$(install_skills 2>&1)
 JSK="${FAKE_HOME}/.claude-lab/jarvis/.claude/skills"
 CSK="${FAKE_HOME}/.claude-lab/coder/.claude/skills"
-check "skills: jarvis 12/12"            grep -q '(12/12)' <<<"$OUT"
+check "skills: jarvis 13/13"            grep -q '(13/13)' <<<"$OUT"
 check "skills: jarvis has skill-finder" test -f "${JSK}/skill-finder/SKILL.md"
-check "skills: coder copy 12"           grep -q 'Coder skills: 12 copied, 0 already there' <<<"$OUT"
+check "skills: coder copy 13"           grep -q 'Coder skills: 13 copied, 0 already there' <<<"$OUT"
 check "skills: coder has skill-finder"  test -f "${CSK}/skill-finder/SKILL.md"
 check "skills: coder copy is a copy"    test ! -L "${CSK}/present"
 check "skills: coder plugin linked"     test "$(readlink "${PR}/.claude/skills")" = "$CSK"
 echo 'OWNER EDIT' >>"${CSK}/present/SKILL.md"; echo 'mine' >"${CSK}/present/extra.txt"
 OUT=$(install_skills 2>&1)
 check "skills: re-run keeps coder edits" bash -c "grep -q 'OWNER EDIT' '${CSK}/present/SKILL.md' && test -f '${CSK}/present/extra.txt'"
-check "skills: re-run reports kept"     grep -q 'Coder skills: 0 copied, 12 already there' <<<"$OUT"
+check "skills: re-run reports kept"     grep -q 'Coder skills: 0 copied, 13 already there' <<<"$OUT"
 CODER_INSTALLED=0; rm -rf "${CSK:?}"
 install_skills >/dev/null 2>&1
 check "skills: no coder -> no copy"     test ! -e "$CSK"
@@ -308,9 +308,31 @@ check "refs: STAFF names Coder"         grep -q '| Coder | `coder` |' "${FAKE_HO
 install_team_refs >/dev/null 2>&1
 check "refs: re-run one marker block"   test "$(grep -c 'BEGIN neurootdel-install: team-rules' "${FAKE_HOME}/.claude-lab/coder/.claude/CLAUDE.md")" -eq 1
 
+# D2 (#2068): --solo on TEAM: the Coder's learned practices are a reference (not loaded every turn), so its
+# CLAUDE.md names them, the pointer verify-stage.sh's solo_refs_ok looks for.
+CCL="${FAKE_HOME}/.claude-lab/coder/.claude/CLAUDE.md"
+CLP="${FAKE_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin/.claude/learned-practices/learned-practices.md"
+check "D2 control: without --solo the Coder names no learned-practices reference" bash -c "! grep -q 'learned-practices' '$CCL'"
+SOLO=1
+install_team_refs >/dev/null 2>&1; RC=$?
+check "D2 solo: rc 0"                   test "$RC" -eq 0
+check "D2 solo: coder team-rules @ stays (loaded)" grep -q '^@~/.claude-lab/shared/team-rules.md$' "$CCL"
+check "D2 solo: coder CLAUDE.md names its learned-practices reference" grep -qF -- "- опыт агентов: ~/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin/.claude/learned-practices/learned-practices.md" "$CCL"
+check "D2 solo: the named file is there" test -f "$CLP"
+H="$FAKE_HOME"
+# shellcheck disable=SC1090
+source <(sed -n '/^solo_refs_ok()/,/^}/p' "${REPO}/lib/verify-stage.sh")
+check "D2 solo: verify's solo_refs_ok accepts the Coder" solo_refs_ok "$CCL" "${FAKE_HOME}/.claude-lab/coder/.claude/dashi-plugin-claude-code/plugin"
+install_team_refs >/dev/null 2>&1
+check "D2 solo: re-run one marker block, one pointer" bash -c "test \"\$(grep -c 'BEGIN neurootdel-install: team-rules' '$CCL')\" -eq 1 && test \"\$(grep -c 'опыт агентов' '$CCL')\" -eq 1"
+SOLO=0
+
 # --- services: Coder enabled and started like Jarvis -----------------------------------------------
 CALLS="${TDIR}/calls"; : >"$CALLS"
-systemctl() { printf '%s\n' "$*" >>"$CALLS"; return 0; }
+# read-only `systemctl show` (the other-engine check of enable_services, Codex team r3 H1): the unit is unknown
+# to systemd (no second engine here), not logged
+systemctl() { [[ "$1" == show ]] && { printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; return 0; }
+              printf '%s\n' "$*" >>"$CALLS"; return 0; }
 _retire_legacy_gateway() { return 0; }
 printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN_J" >"${JARVIS_ENV_DIR}/channel.env"
 printf '{}' >"${FAKE_HOME}/.claude/.credentials.json"

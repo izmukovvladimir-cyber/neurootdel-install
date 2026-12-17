@@ -28,7 +28,7 @@ flock -n 9 || exit 0
 [[ "${1:-}" != "--now" && -e "$marker" ]] && exit 0
 # "days:path".
 dirs=()
-read -r -a agents <<< "${CHANNEL_AGENTS:-jarvis}"
+read -r -a agents <<< "${CHANNEL_AGENTS-jarvis}"
 tmproot="/tmp/claude-$(id -u)"
 for a in "${agents[@]}"; do
   [[ "$a" =~ ^[a-z0-9-]+$ ]] || continue

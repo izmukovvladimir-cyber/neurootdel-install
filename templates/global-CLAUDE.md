@@ -1,7 +1,7 @@
 # Global agent context ({{USER_NAME}})
 
 This file is loaded by every Claude Code session under the `{{USER}}` user,
-including both the chat agent (Jarvis) and the server-doctor agent (Richard).
+including both the main chat agent and the server-doctor agent (Richard).
 Project-level CLAUDE.md files override or extend what is written here.
 
 ## Identity

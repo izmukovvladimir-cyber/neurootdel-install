@@ -51,10 +51,13 @@ HERMES_HOME="${H}/.hermes"
 PASS=0
 FAIL=0
 WARN=0
+WAITING=()   # roles that cannot run until the owner logs in (⚠, not ❌): named again before the verdict
 yes_() { PASS=$((PASS + 1)); printf '✅ %s\n' "$1"; }
 no_()  { FAIL=$((FAIL + 1)); printf '❌ %s\n   как починить: %s\n' "$1" "$2"; }
 # warn_ <text> -- not a failure: a thing that comes later by itself or was left out on purpose.
 warn_() { WARN=$((WARN + 1)); printf '⚠ %s\n' "$1"; }
+# waiting_ <role> <text> -- a ⚠ for a role that is installed but does not run until a login is made.
+waiting_() { WAITING+=("$1"); warn_ "$2"; }
 # check <text> <fix hint> <command...> -- one line of the checklist.
 check() {
     local text=$1 hint=$2; shift 2
@@ -193,6 +196,23 @@ skills_ok() {
 starter_ok() { grep -qF -- "<!-- agent-rules-starter:begin -->" "$1" || grep -qF -- "Понял так" "$1"; }
 
 cron_on() { [[ -f "${CRON_DIR}/$1" && ! -e "$2" ]]; }
+# hermes_homes -- the GPT (Hermes) agents' homes of this server that hold a role (SOUL.md), one per line
+hermes_homes() { local d; for d in "$H"/.hermes "$H"/.hermes-*; do [[ -d "$d" && ! -L "$d" && -f "$d/SOUL.md" ]] && printf '%s\n' "$d"; done; return 0; }
+# hermes_backup_ok -- #2068 G5: the nightly backup takes the GPT agents' memory: the installed memory-backup.sh carries
+# the Hermes part, and the newest archive (once there is one) holds the SOUL.md of every Hermes home older than it.
+hermes_backup_ok() {
+    local last listing d
+    grep -q '^HERMES_PARTS=' "$LIB/memory-backup.sh" 2>/dev/null || return 1
+    last=$(find "${H}/backups/memory" -maxdepth 1 -name 'memory-*.tar.gz' -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+    [[ -n "$last" ]] || return 0
+    # an archive made before memory-backup.sh was updated could not hold them yet: the next night shows
+    [[ "$last" -nt "$LIB/memory-backup.sh" ]] || return 0
+    listing=$(tar -tzf "$last" 2>/dev/null) || return 1
+    while IFS= read -r d; do
+        [[ -n "$d" && ! "$d/SOUL.md" -nt "$last" ]] || continue
+        grep -qx "${d#"$H"/}/SOUL.md" <<<"$listing" || return 1
+    done <<<"$(hermes_homes)"
+}
 
 agent_crontab() {
     if [[ $EUID -eq 0 ]]; then crontab -u "$U" -l 2>/dev/null; else crontab -l 2>/dev/null; fi
@@ -218,6 +238,36 @@ auditor_logged_in() {
     jq -e '(.credential_pool["openai-codex"] // []) | length > 0' "${HERMES_HOME}/auth.json" >/dev/null 2>&1
 }
 
+# gpt_login_in <hermes home> -- the ChatGPT login (openai-codex) is in that home's auth.json
+gpt_login_in() {
+    jq -e '(.credential_pool["openai-codex"] // []) | length > 0' "${1}/auth.json" >/dev/null 2>&1
+}
+
+# claude_login_here -- a Claude login on this server (the same two places the installer looks at)
+claude_login_here() { [[ -s "${H}/.claude/.credentials.json" || -s "${H}/.secrets/claude-oauth.env" ]]; }
+
+# gpt_waits_login <unit> <hermes home> -- the GPT engine is there (its unit file is installed, or dual-engine.status
+# names it as missing only the ChatGPT login) and cannot start because the ChatGPT login is not made yet.
+gpt_waits_login() {
+    gpt_login_in "$2" && return 1
+    [[ -e "${ETC}/systemd/system/${1}.service" ]] && return 0
+    grep -qE "unit=${1} .*missing=ChatGPT login" "${VAR_LIB}/${U}-install/dual-engine.status" 2>/dev/null
+}
+
+# engine_service_check <label> <claude unit> <gpt unit> <gpt home> <fix hint> -- a role that runs on either engine:
+# the Claude unit or its GPT unit active = ✅; both off only because there is no ChatGPT login (and no Claude login
+# for the Claude unit either) = ⚠ with the reason; anything else = ❌ as before.
+engine_service_check() {
+    local label=$1 cu=$2 gu=$3 gh=$4 hint=$5
+    if unit_active "$cu" || unit_active "$gu"; then
+        yes_ "${label}: сервис ${cu} работает"   # either engine counts; the line keeps its text
+    elif ! claude_login_here && gpt_waits_login "$gu" "$gh"; then
+        waiting_ "$label" "${label}: сервис ${gu} не запущен: нет входа ChatGPT (и входа Claude). Вход по подсказке установщика, затем запусти установщик снова"
+    else
+        no_ "${label}: сервис ${cu} работает" "$hint"
+    fi
+}
+
 SUDO_HINT="запусти проверку через sudo: sudo neurootdel-verify"
 
 # --- channel agents (Jarvis, Coder) ---------------------------------------------------------------
@@ -227,9 +277,10 @@ check_channel_agent() {
     local plugin="${ws}/dashi-plugin-claude-code/plugin"
     section "${label} (${agent})"
     BOT_FILES+=("${label}=${env}")
-    check "${label}: сервис ${unit} работает" \
-        "после входа в Claude: sudo systemctl restart ${unit}; причина в журнале: sudo journalctl -u ${unit} -n 50" \
-        unit_active "$unit"
+    local gpt_unit="hermes-gpt"
+    [[ "$agent" == coder ]] && gpt_unit="hermes-coder"
+    engine_service_check "$label" "$unit" "$gpt_unit" "${H}/.${gpt_unit}" \
+        "после входа в Claude: sudo systemctl restart ${unit}; причина в журнале: sudo journalctl -u ${unit} -n 50"
     check "${label}: свой бот отвечает Telegram (getMe)" \
         "впиши токен своего бота из @BotFather в ${env} (TELEGRAM_BOT_TOKEN), урок docs/lesson-create-bots.md; без доступа к файлу ${SUDO_HINT}" \
         bot_ok "$env"
@@ -294,7 +345,7 @@ section_server() {
     check "Хуки защиты всех сессий (опасные команды, защита файлов)" \
         "запусти установщик снова: шаг хуков пишет ${H}/.claude/settings.json" \
         has_all "${H}/.claude/settings.json" block-dangerous.py protect-files.sh compact-open-items-reminder.py
-    check "Ротация памяти по расписанию (crontab ${U})" \
+    role_on jarvis && check "Ротация памяти по расписанию (crontab ${U})" \
         "запусти установщик снова; без sudo проверка не видит чужой crontab: ${SUDO_HINT}" \
         bash -c '[[ "$1" == *"memory rotation end"* ]]' _ "$(agent_crontab)"
     check "Ночной сброс сессий агентов" \
@@ -309,6 +360,11 @@ section_server() {
     check "Ночной бэкап памяти" \
         "запусти установщик снова; если стоит стоп: rm ${H}/backups/memory/STOP" \
         cron_on "${U}-memory-backup" "${H}/backups/memory/STOP"
+    if [[ -n "$(hermes_homes)" ]]; then
+        check "Ночной бэкап берёт память GPT-агентов (дома Hermes, ~/business)" \
+            "запусти установщик снова: он обновит ${LIB}/memory-backup.sh; последний архив: ${H}/backups/memory" \
+            hermes_backup_ok
+    fi
     if [[ -z "${OFFSITE_REPO:-}" ]]; then
         no_ "Копии памяти вне сервера нет (репозиторий GitHub не подключён)" \
             "sudo neurootdel-offsite-setup покажет ключ и 3 шага: приватный репозиторий, ключ в Deploy keys с записью, команда с адресом репозитория"
@@ -355,6 +411,12 @@ samples_line() {
     fi
 }
 
+# role_on <role> -- the role belongs to this install: guard.conf TEAM_ROLES (install.sh --roles, #2068) names it, or
+# there is no selection (every role of the stage, as before). A role not chosen is not installed and not checked.
+role_on() { [[ -z "${TEAM_ROLES:-}" || ",${TEAM_ROLES}," == *",$1,"* ]]; }
+# not_chosen <label> -- the line for a role the owner did not choose for this client (no error, no warning)
+not_chosen() { printf 'ℹ %s не выбран для этого сервера (роли: %s): не ставился и не проверяется\n' "$1" "$TEAM_ROLES"; }
+
 # richard_skipped <env> <unit> -- --solo without Richard's bot: no token in his env file (missing or
 # readable and empty; an unreadable one proves nothing) and his service not running.
 richard_skipped() {
@@ -374,9 +436,9 @@ check_richard() {
         return 0
     fi
     BOT_FILES+=("Richard=${env}")
-    check "Richard: сервис ${unit} работает" \
-        "после входа в Claude: sudo systemctl restart ${unit}; причина: sudo journalctl -u ${unit} -n 50" \
-        unit_active "$unit"
+    # the TEAM mode switch may run him on his GPT engine (hermes-richard): either engine running counts
+    engine_service_check "Richard" "$unit" hermes-richard "${H}/.hermes-richard" \
+        "после входа в Claude: sudo systemctl restart ${unit}; причина: sudo journalctl -u ${unit} -n 50"
     check "Richard: свой бот отвечает Telegram (getMe)" \
         "впиши токен отдельного бота Richard в ${env} (TELEGRAM_BOT_TOKEN), урок docs/lesson-create-bots.md; без доступа ${SUDO_HINT}" \
         bot_ok "$env"
@@ -392,12 +454,23 @@ check_auditor() {
     local bus="${H}/var/lib/auditor-bus"
     section "Auditor (Hermes)"
     BOT_FILES+=("Auditor=${HERMES_HOME}/.env")
-    check "Auditor: сервис hermes-auditor работает" \
-        "после входа ChatGPT (урок docs/lesson-auditor.md): sudo systemctl restart hermes-auditor; причина: sudo journalctl -u hermes-auditor -n 50" \
-        unit_active hermes-auditor
-    check "Auditor: вход ChatGPT сделан" \
-        "войди своим ChatGPT по уроку docs/lesson-auditor.md (команда auth add openai-codex); без доступа ${SUDO_HINT}" \
-        auditor_logged_in
+    # installed but waiting for the ChatGPT login = ⚠ (the owner's step), a missing unit stays ❌
+    local aud_waits=0
+    gpt_waits_login hermes-auditor "$HERMES_HOME" && aud_waits=1
+    if (( aud_waits )) && ! unit_active hermes-auditor; then
+        waiting_ Auditor "Auditor: сервис hermes-auditor не запущен: нет входа ChatGPT (после входа: sudo systemctl restart hermes-auditor)"
+    else
+        check "Auditor: сервис hermes-auditor работает" \
+            "после входа ChatGPT (урок docs/lesson-auditor.md): sudo systemctl restart hermes-auditor; причина: sudo journalctl -u hermes-auditor -n 50" \
+            unit_active hermes-auditor
+    fi
+    if (( aud_waits )); then
+        warn_ "Auditor: вход ChatGPT не сделан: нет входа ChatGPT (урок docs/lesson-auditor.md, команда auth add openai-codex)"
+    else
+        check "Auditor: вход ChatGPT сделан" \
+            "войди своим ChatGPT по уроку docs/lesson-auditor.md (команда auth add openai-codex); без доступа ${SUDO_HINT}" \
+            auditor_logged_in
+    fi
     check "Auditor: свой бот отвечает Telegram (getMe)" \
         "впиши токен отдельного бота Auditor в ${HERMES_HOME}/.env (TELEGRAM_BOT_TOKEN) или запусти установщик с --stage intensive" \
         bot_ok "${HERMES_HOME}/.env"
@@ -410,9 +483,33 @@ check_auditor() {
     check "Auditor: сброс сессии аудитора по расписанию (250k, память сохраняется до сброса)" \
         "запусти установщик снова с --stage intensive; если стоит стоп: rm ${H}/.claude-lab/shared/state/hermes-auditor-reset/STOP" \
         cron_on "${U}-hermes-reset" "${H}/.claude-lab/shared/state/hermes-auditor-reset/STOP"
-    check "Auditor: мост для задач от агентов работает" \
-        "sudo systemctl restart hermes-auditor-bridge; если стоит стоп: rm ${bus}/STOP" \
-        bash -c '[[ "$(systemctl is-active hermes-auditor-bridge 2>/dev/null)" == active && -d "$1/inbox" && ! -e "$1/STOP" ]]' _ "$bus"
+    if (( aud_waits )) && ! unit_active hermes-auditor && [[ -e "${ETC}/systemd/system/hermes-auditor-bridge.service" ]]; then
+        warn_ "Auditor: мост hermes-auditor-bridge не запущен: нет входа ChatGPT у Auditor"
+    else
+        check "Auditor: мост для задач от агентов работает" \
+            "sudo systemctl restart hermes-auditor-bridge; если стоит стоп: rm ${bus}/STOP" \
+            bash -c '[[ "$(systemctl is-active hermes-auditor-bridge 2>/dev/null)" == active && -d "$1/inbox" && ! -e "$1/STOP" ]]' _ "$bus"
+    fi
+}
+
+# check_lead -- the Руководитель (hermes-lead, or claude-lead after `mode claude`): checked when chosen (--roles)
+check_lead() {
+    local env="${H}/.hermes-lead/.env"
+    section "Руководитель (lead)"
+    BOT_FILES+=("Lead=${env}")
+    if ! unit_active hermes-lead && ! unit_active claude-lead && gpt_waits_login hermes-lead "${H}/.hermes-lead"; then
+        waiting_ Руководитель "Руководитель: сервис hermes-lead не запущен: нет входа ChatGPT (после входа: sudo systemctl restart hermes-lead)"
+    else
+        check "Руководитель: сервис hermes-lead (или claude-lead) работает" \
+            "после входа ChatGPT: sudo systemctl restart hermes-lead; причина: sudo journalctl -u hermes-lead -n 50" \
+            bash -c 'for u in hermes-lead claude-lead; do [[ "$(systemctl is-active "$u" 2>/dev/null)" == active ]] && exit 0; done; exit 1'
+    fi
+    check "Руководитель: свой бот отвечает Telegram (getMe)" \
+        "впиши токен отдельного бота Руководителя в ${env} (TELEGRAM_BOT_TOKEN), урок docs/lesson-create-bots.md; без доступа ${SUDO_HINT}" \
+        bot_ok "$env"
+    check "Руководитель: владелец в списке доступа бота" \
+        "твой id из @userinfobot в TELEGRAM_ALLOWED_USERS файла ${env}, затем sudo systemctl restart hermes-lead" \
+        owner_in "$env" TELEGRAM_ALLOWED_USERS
 }
 
 check_editorial() {
@@ -437,25 +534,38 @@ check_editorial() {
 printf 'Проверка этапа: %s (%s)\n' "$STAGE" \
     "$([[ "$STAGE" == intensive ]] && echo "Jarvis, Richard, Coder, Auditor" || echo "Jarvis, Richard")"
 
-check_channel_agent jarvis Jarvis
+[[ -z "${TEAM_ROLES:-}" ]] || printf 'Роли этого сервера (выбраны при установке): %s\n' "$TEAM_ROLES"
+if role_on jarvis; then check_channel_agent jarvis Jarvis; else not_chosen Jarvis; fi
 check_richard
 coder_here=0
 [[ -n "$(env_get "${CR}/coder/channel.env" TELEGRAM_BOT_TOKEN)" ]] && coder_here=1
-if [[ "$STAGE" == intensive || "$coder_here" == 1 ]]; then
+if ! role_on coder; then
+    not_chosen Coder
+elif [[ "$STAGE" == intensive || "$coder_here" == 1 ]]; then
     check_channel_agent coder Coder
 fi
 auditor_here=0
 [[ -f "${HERMES_HOME}/.env" ]] && auditor_here=1
-if [[ "$STAGE" == intensive || "$auditor_here" == 1 ]]; then
+if ! role_on auditor; then
+    not_chosen Auditor
+elif [[ "$STAGE" == intensive || "$auditor_here" == 1 ]]; then
     check_auditor
+fi
+if [[ -n "${TEAM_ROLES:-}" ]]; then
+    if role_on lead; then check_lead; else not_chosen Руководитель; fi
 fi
 section_server
 check_editorial
 
 printf '\nИтог: %s ✅, %s ❌%s\n' "$PASS" "$FAIL" "$( ((WARN)) && printf ', %s ⚠' "$WARN")"
+((${#WAITING[@]})) && printf '⏸ Не работают, пока не сделан вход (ChatGPT или Claude, по движку роли): %s\n' "${WAITING[*]}"
 if [[ "$FAIL" -gt 0 ]]; then
     printf 'Почини строки с ❌ по подсказкам и запусти снова: sudo neurootdel-verify\n'
     exit 1
 fi
-printf 'Этап %s пройден и установлен полностью.\n' "$STAGE"
+if ((${#WAITING[@]})); then
+    printf 'Этап %s установлен, но роли не запущены до входа: %s. Сделай вход по подсказкам установщика и запусти проверку снова.\n' "$STAGE" "${WAITING[*]}"
+else
+    printf 'Этап %s пройден и установлен полностью.\n' "$STAGE"
+fi
 exit 0

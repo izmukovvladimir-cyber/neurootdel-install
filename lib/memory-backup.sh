@@ -5,7 +5,9 @@
 # hour of the OWNER's clock (OWNER_TIMEZONE), before the nightly session reset at 04:00.
 #
 # What: each agent's .claude/{CLAUDE.md,core,memory,library}, their auto-memory dirs
-# ~/.claude/projects/*/memory, ~/.claude/CLAUDE.md, ~/knowledge, the shared team rules file.
+# ~/.claude/projects/*/memory, ~/.claude/CLAUDE.md, ~/knowledge, the shared team rules file; every Hermes home
+# (~/.hermes, ~/.hermes-<role>): memories, SOUL.md, AGENTS.md, handoff.md, decisions.md, skills, skills-archive
+# (HERMES_PARTS, #2068 G5); the owner's business profile ~/business (onboarding of the GPT agents).
 # Not: secrets, sessions, .env/.key/.pem, credentials, *.bak-* copies.
 # Where: $DEST/memory-YYYYmmdd-HHMM.tar.gz (dir 700, files 600), kept KEEP_DAYS days.
 # Stop: touch $DEST/STOP (or remove the cron file). Restore: tar -xzf <archive> -C /some/dir.
@@ -24,7 +26,7 @@ fi
 DEST="${MEMBK_DEST:-$H/backups/memory}"
 KEEP_DAYS="${MEMBK_KEEP_DAYS:-14}"
 # Channel agents plus any other workspace with memory (richard), only those that exist.
-read -r -a AGENTS <<< "${CHANNEL_AGENTS:-jarvis} richard"
+read -r -a AGENTS <<< "${CHANNEL_AGENTS-jarvis} richard"
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERR $*"; exit 1; }
@@ -56,8 +58,18 @@ for d in "$H"/.claude/projects/*/memory; do
         fi
     done
 done
-for f in .claude/CLAUDE.md knowledge .claude-lab/shared/team-rules.md; do
+for f in .claude/CLAUDE.md knowledge .claude-lab/shared/team-rules.md business; do
     [[ -e "$H/$f" ]] && items+=("$f")
+done
+# The GPT (Hermes) agents: memory and role live in the Hermes home; never auth.json, .env, state.db, sessions.
+HERMES_PARTS=(memories SOUL.md AGENTS.md handoff.md decisions.md skills skills-archive)
+hermes_homes=()
+for hh in "$H"/.hermes "$H"/.hermes-*; do
+    [[ -d "$hh" && ! -L "$hh" ]] || continue
+    hermes_homes+=("${hh#"$H"/}")
+    for part in "${HERMES_PARTS[@]}"; do
+        [[ -e "$hh/$part" ]] && items+=("${hh#"$H"/}/$part")
+    done
 done
 (( ${#items[@]} > 0 )) || die "nothing to back up"
 
@@ -71,10 +83,10 @@ tar -C "$H" -czf "$tmp" \
     --exclude='secrets' --exclude='.ssh' --exclude='session-env' \
     --exclude='*.session' --exclude='*.session-journal' \
     --exclude='.env' --exclude='.env.*' --exclude='*.env' --exclude='*.env.*' --exclude='*.key' --exclude='*.pem' \
-    --exclude='.credentials.json' --exclude='*credential*' \
+    --exclude='.credentials.json' --exclude='*credential*' --exclude='auth.json' \
     --exclude='id_rsa*' --exclude='id_ed25519*' --exclude='id_ecdsa*' --exclude='id_dsa*' \
     --exclude='__pycache__' --exclude='node_modules' --exclude='*.bak-*' \
-    --warning=no-file-changed \
+    --warning=no-file-changed --ignore-failed-read \
     "${items[@]}" || rc=$?
 # GNU tar: 1 = some file changed while being read (archive still valid), 2 = fatal.
 (( rc <= 1 )) || die "tar failed rc=$rc"
@@ -84,6 +96,10 @@ listing="$(tar -tzf "$tmp")" || die "cannot list archive"
 for a in "${AGENTS[@]}"; do
     [[ -f "$H/.claude-lab/$a/.claude/core/rules.md" ]] || continue
     grep -qx ".claude-lab/$a/.claude/core/rules.md" <<<"$listing" || die "archive misses $a core/rules.md"
+done
+for hh in "${hermes_homes[@]}"; do
+    [[ -f "$H/$hh/SOUL.md" ]] || continue
+    grep -qx "$hh/SOUL.md" <<<"$listing" || die "archive misses $hh/SOUL.md"
 done
 if grep -Ei '(^|/)(\.env(\..*)?|[^/]*\.env(\..*)?|[^/]*\.(pem|key)|\.credentials\.json|[^/]*credential[^/]*|[^/]*\.session(-journal)?|id_(rsa|ed25519|ecdsa|dsa)[^/]*)$|(^|/)(secrets|\.ssh)/' <<<"$listing" >/dev/null; then
     die "archive would contain a secret-shaped file, not published"
