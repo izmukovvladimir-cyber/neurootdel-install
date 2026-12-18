@@ -32,7 +32,7 @@
    - «Мой Аудитор»
    - «Мой Руководитель»
 3. BotFather спросит адрес (username). Адрес пишется латиницей, без пробелов, и обязательно заканчивается на
-   `bot`. Например `anna_jarvis_bot`, `anna_richard_bot`, `anna_coder_bot`, `anna_auditor_bot`, `anna_lead_bot`. Если адрес
+   `bot`. Например `anna_agent_bot`, `anna_richard_bot`, `anna_coder_bot`, `anna_auditor_bot`, `anna_lead_bot`. Если адрес
    занят, BotFather попросит другой: добавь цифру или своё имя.
 4. BotFather пришлёт сообщение с токеном. Токен выглядит так: `1234567890:AAH...` (цифры, двоеточие, длинная
    строка из букв).
